@@ -1,9 +1,9 @@
 This is Keras/TensorFlow implementation for the Vascular Function Extraction Model (VFEM), forked from https://github.com/wallaceloos/vascular_function. A pretrained model is also provided.
 ### Requirements
 
- - TensorFlow 2.12+
- - Keras 2.12+
- - Python 3.9+
+ - TensorFlow 2.21+
+ - Keras 3
+ - Python 3.12 (tested)
  - Numpy
  - Scipy
  - Pandas
@@ -12,9 +12,15 @@ This is Keras/TensorFlow implementation for the Vascular Function Extraction Mod
 `conda` and `venv` are recommended for managing your Python environments.
 The easiest way to set up your environment is to use `venv`. For example:
 ```bash
-sudo apt install python3.10-venv
-python3 -m venv tf
+sudo apt install python3.12-venv
+python3.12 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
+```
+`tensorflow[and-cuda]` and `cupy-cuda12x` install the CUDA 12 libraries TensorFlow and CuPy need, so only an NVIDIA driver is required on the system.
+If `python -c "import tensorflow as tf; print(tf.config.list_physical_devices('GPU'))"` prints `[]` (e.g. a system CUDA on `LD_LIBRARY_PATH` shadows the pip libraries), put the pip-installed libraries first after activating:
+```bash
+export LD_LIBRARY_PATH=$(ls -d $VIRTUAL_ENV/lib/python3*/site-packages/nvidia/*/lib | paste -sd:):$LD_LIBRARY_PATH
 ```
 
 ### Preparing the data
@@ -24,7 +30,7 @@ pip install -r requirements.txt
 
 ### Inference
 
-To use the model you can load the weights provided [here](https://github.com/petmri/vascular_function/releases/download/v2.0.0/model_weight_huber1.h5) and run:
+To use the model you can load the weights provided [here](https://github.com/petmri/AutoAIF/releases/download/v2.0.1/model_weight_huber1.h5) and run:
 
     python main_vif.py --mode inference --input_path /path/to/data/input_data.nii.gz \
     --model_weight_path /path/to/model_weight/weight.h5  \

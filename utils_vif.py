@@ -1,4 +1,5 @@
 import os
+import json
 import numpy as np
 import random
 import tensorflow as tf
@@ -29,6 +30,11 @@ X_DIM = 256
 Y_DIM = 256
 Z_DIM = 32
 T_DIM = 32
+
+# label value for scans without a steady-state annotation (masked out of the loss)
+STEADY_STATE_MISSING = -1.0
+# bump when the TFRecord contents change so stale records are caught before training
+TFRECORD_VERSION = 2
 
 def preprocessing(vol):
     
@@ -109,6 +115,44 @@ def _ndarray_feature(array):
     """Returns a float_list from a float / double."""
     return tf.train.Feature(float_list=tf.train.FloatList(value=array))
 
+
+def _mask_to_json_path(mask_path):
+    if mask_path.endswith('.nii.gz'):
+        return mask_path[:-7] + '.json'
+    if mask_path.endswith('.nii'):
+        return mask_path[:-4] + '.json'
+    return mask_path + '.json'
+
+
+def _steady_state_end_norm_from_json(mask_path, original_t_dim):
+    json_path = _mask_to_json_path(mask_path)
+    if not os.path.exists(json_path):
+        print(f"No steady-state label for {mask_path}, excluding it from the steady-state loss")
+        return STEADY_STATE_MISSING
+
+    with open(json_path, 'r', encoding='utf-8') as f:
+        metadata = json.load(f)
+
+    if 'SteadyStateEndTimeIndex' not in metadata:
+        print(f"No SteadyStateEndTimeIndex in {json_path}, excluding it from the steady-state loss")
+        return STEADY_STATE_MISSING
+
+    end_idx = int(metadata['SteadyStateEndTimeIndex'])
+    # the label indexes the image's own time axis, so trust the image over the metadata
+    source_t_dim = int(original_t_dim)
+    image_shape = metadata.get('ImageShape', [])
+    if isinstance(image_shape, list) and len(image_shape) == 4 and int(image_shape[3]) != source_t_dim:
+        raise ValueError(f"{json_path} has {image_shape[3]} time points but the image has {source_t_dim}")
+
+    source_t_dim = max(source_t_dim, 2)
+    end_idx = int(np.clip(end_idx, 0, source_t_dim - 1))
+
+    # Scale label to the resampled temporal dimension used for training.
+    end_idx_resampled = int(np.round(end_idx * (T_DIM - 1) / (source_t_dim - 1)))
+    end_idx_resampled = int(np.clip(end_idx_resampled, 0, T_DIM - 1))
+
+    return np.float32(end_idx_resampled / float(T_DIM - 1))
+
 def serialize_example(img: str, mask: str) -> tf.train.Example:
     # convert to numpy array
     # nii0 = np.asanyarray(nib.load(img).dataobj)
@@ -124,6 +168,7 @@ def serialize_example(img: str, mask: str) -> tf.train.Example:
     vol_crop = np.zeros([X_DIM, Y_DIM, Z_DIM, T_DIM])
     #normalization
     vol = (vol - np.min(vol)) / ((np.max(vol) - np.min(vol))).astype(np.float32)
+    steady_state_end_norm = _steady_state_end_norm_from_json(mask, vol.shape[3])
     img2 = nib.load(mask)
     mask = np.array(img2.dataobj)
 
@@ -144,7 +189,9 @@ def serialize_example(img: str, mask: str) -> tf.train.Example:
     num = np.sum(roi_, axis = (0, 1, 2), keepdims=False)
     den = np.sum(mask_train_, axis = (0, 1, 2), keepdims=False)
     intensities = num/(den+1e-8)
-    intensities = np.asarray(intensities)
+    # dtype otherwise depends on the mask's dtype, and parse_1_example expects float32
+    intensities = np.asarray(intensities, dtype=np.float32)
+    vol_crop = vol_crop.astype(np.float32)
 
     #CoM
     ii, jj, kk = np.meshgrid(np.arange(X_DIM), np.arange(Y_DIM), np.arange(Z_DIM), indexing='ij')
@@ -169,6 +216,8 @@ def serialize_example(img: str, mask: str) -> tf.train.Example:
         # 'mask': _bytes_feature(tf.io.serialize_tensor(mask).numpy())
         # 'curve': _ndarray_feature(intensities),
         'curve': _bytes_feature(tf.io.serialize_tensor(intensities).numpy()),
+        'steady_state_end': _float_feature(steady_state_end_norm),
+        'record_version': _int64_feature(TFRECORD_VERSION),
     }
 
     example_proto = tf.train.Example(features=tf.train.Features(feature=feature))
@@ -194,10 +243,33 @@ def write_records(niis, masks, n_per_record: int, outfile: str) -> None:
                 writer.write(example.SerializeToString())
 
 
+def tfrecords_are_current(files) -> bool:
+    """check the first record was written by the current serialize_example"""
+    if not files:
+        return False
+    record = next(iter(tf.data.TFRecordDataset(files[0], compression_type="GZIP")))
+    feature = tf.train.Example.FromString(record.numpy()).features.feature
+    return 'record_version' in feature and feature['record_version'].int64_list.value[0] == TFRECORD_VERSION
+
+
 def parse_1_example(example) -> tf.Tensor:
     X = tf.io.parse_tensor(example['image_raw'], out_type=tf.float32)
-    Y = tf.io.parse_tensor(example['curve'], out_type=tf.float32)
-    return X, Y
+    curve = tf.io.parse_tensor(example['curve'], out_type=tf.float32)
+    X = tf.ensure_shape(X, (X_DIM, Y_DIM, Z_DIM, T_DIM))
+    curve = tf.ensure_shape(curve, (T_DIM,))
+    end_ss = tf.cast(example['steady_state_end'], tf.float32)
+    end_ss = tf.expand_dims(end_ss, axis=-1)
+    end_ss = tf.ensure_shape(end_ss, (1,))
+
+    dummy_mask = tf.zeros((X_DIM, Y_DIM, Z_DIM, 1), dtype=tf.float32)
+    dummy_vol = tf.zeros((), dtype=tf.float32)
+
+    return X, {
+        'cast': dummy_mask,
+        'vf': curve,
+        'vol': dummy_vol,
+        'end_of_steady_state': end_ss,
+    }
 
 
 def decode_example(record_bytes)-> dict:
@@ -207,6 +279,7 @@ def decode_example(record_bytes)-> dict:
           'image_raw': tf.io.FixedLenFeature([], dtype=tf.string),
         #   "mask": tf.io.FixedLenFeature([], dtype=tf.string),
           'curve': tf.io.FixedLenFeature([], dtype=tf.string),
+          'steady_state_end': tf.io.FixedLenFeature([], dtype=tf.float32),
           }
     )
     return example

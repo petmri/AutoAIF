@@ -32,31 +32,34 @@ Z_DIM = 32
 T_DIM = 32
 
 def quality_peak(y_true, y_pred):
-    peak_ratio = tf.reduce_max(y_pred) / tf.reduce_mean(y_pred)
+    peak_ratio = tf.reduce_max(y_pred, axis=-1) / tf.reduce_mean(y_pred, axis=-1)
     peak_ratio = tf.cast(peak_ratio, tf.float32)
 
     return (1 / (1 + tf.exp(-3.5 * peak_ratio + 7.5))) * (100 / 0.4499714351078607)
 
 def quality_tail(y_true, y_pred):
     # end is mean of last 20% of curve
-    end_ratio = tf.reduce_mean(y_pred[-int(float(int(len(y_pred)))*0.2):])
+    tail_length = tf.maximum(tf.shape(y_pred)[-1] // 5, 1)
+    end_ratio = tf.reduce_mean(y_pred[:, -tail_length:], axis=-1)
     end_ratio = tf.cast(end_ratio, tf.float32)
-    quality = (1 - (end_ratio / (1.1 * tf.reduce_mean(y_pred))) ** 2)
+    quality = (1 - (end_ratio / (1.1 * tf.reduce_mean(y_pred, axis=-1))) ** 2)
     return quality * (100 / 0.33436023529043213)
 
 def quality_base_to_mean(y_true, y_pred):
-    baseline = tf.argmax(y_pred, axis=-1)
-    mask = tf.less(y_pred[:baseline[0]-1], y_pred[0] * 1.75)
-    mask.set_shape([None])  # Specify the mask dimensions
-    masked_curve = tf.boolean_mask(y_pred[:baseline[0]-1], mask)
-    baseline = tf.reduce_mean(masked_curve)
-    quality = (1 - (baseline / tf.reduce_mean(y_pred)) ** 2) * (100 / 0.8831850876454762)
+    peak_index = tf.argmax(y_pred, axis=-1, output_type=tf.int32)
+    time_index = tf.range(tf.shape(y_pred)[-1])[tf.newaxis, :]
+    before_peak = time_index < tf.maximum(peak_index[:, tf.newaxis] - 1, 0)
+    below_threshold = y_pred < y_pred[:, :1] * 1.75
+    mask = tf.logical_and(before_peak, below_threshold)
+    masked_curve = tf.where(mask, y_pred, tf.zeros_like(y_pred))
+    baseline = tf.reduce_sum(masked_curve, axis=-1) / tf.maximum(tf.reduce_sum(tf.cast(mask, tf.float32), axis=-1), 1.0)
+    quality = (1 - (baseline / tf.reduce_mean(y_pred, axis=-1)) ** 2) * (100 / 0.8831850876454762)
     return quality
 
 def quality_peak_time(y_true, y_pred):
-    peak_time = tf.argmax(y_pred)
+    peak_time = tf.argmax(y_pred, axis=-1)
     peak_time = tf.cast(peak_time, tf.float32)
-    num_timeslices = tf.cast(len(y_pred), tf.float32)
+    num_timeslices = tf.cast(tf.shape(y_pred)[-1], tf.float32)
     qpt = (num_timeslices - peak_time) / num_timeslices
     return qpt*(100/0.9081383928571428)
 
@@ -151,6 +154,72 @@ def getVolume(tensor):
     
     vol = tf.math.count_nonzero(mask_thresholded)
     return vol
+
+
+def steadyStateFeatures(curve):
+    # stop_gradient keeps the timing loss from reshaping the AIF mask
+    curve = tf.stop_gradient(curve)
+    # peak-normalize so the head sees curve shape, not each scan's intensity scale
+    return curve / (tf.reduce_max(curve, axis=-1, keepdims=True) + 1e-8)
+
+
+def end_of_steady_state_head(curve):
+    # predicts the end of baseline as a fraction of the (resampled) time axis
+    features = Lambda(steadyStateFeatures, name='steady_state_features')(curve)
+    features = Dense(64, activation='relu')(features)
+    return Dense(1, activation='sigmoid', name='end_of_steady_state')(features)
+
+
+def loss_steady_state(y_true, y_pred):
+    # scans without a label have y_true = -1 and contribute nothing
+    labeled = tf.cast(y_true >= 0, tf.float32)
+    return tf.reduce_sum(labeled * tf.square(y_true - y_pred), axis=-1)
+
+
+class SteadyStateFrameError(tf.keras.metrics.Metric):
+    """mean absolute error in resampled frames, over labeled scans only"""
+    def __init__(self, name='frame_mae', **kwargs):
+        super().__init__(name=name, **kwargs)
+        self.total = self.add_weight(name='total', shape=(), initializer='zeros')
+        self.count = self.add_weight(name='count', shape=(), initializer='zeros')
+
+    def update_state(self, y_true, y_pred, sample_weight=None):
+        labeled = tf.cast(y_true >= 0, tf.float32)
+        self.total.assign_add(tf.reduce_sum(labeled * tf.abs(y_true - y_pred)) * (T_DIM - 1))
+        self.count.assign_add(tf.reduce_sum(labeled))
+
+    def result(self):
+        return self.total / tf.maximum(self.count, 1.0)
+
+    def reset_state(self):
+        self.total.assign(0.0)
+        self.count.assign(0.0)
+
+
+def compile_vif_model(model):
+    opt = tf.keras.optimizers.Adam(learning_rate=0.001)
+    model.compile(
+        optimizer=opt,
+        loss={"cast": None, "vf": loss_huber, "vol": None, "end_of_steady_state": loss_steady_state},
+        loss_weights={"cast": None, "vf": 1.0, "vol": None, "end_of_steady_state": 0.2},
+        metrics={"vf": [quality_ultimate], "end_of_steady_state": [SteadyStateFrameError()]}
+    )
+
+
+def load_vif_weights(model, path):
+    """
+    load weights into a model built by one of the unet3d_* functions;
+    returns False if the checkpoint predates the end-of-steady-state head
+    (the mask/curve weights are still loaded, the head stays untrained)
+    """
+    try:
+        model.load_weights(path)
+        return True
+    except ValueError:
+        # older checkpoints only have the cast/vf/vol outputs
+        tf.keras.models.Model(inputs=model.inputs, outputs=model.outputs[:3]).load_weights(path)
+        print(f'{path} has no end-of-steady-state head, skipping that prediction')
+        return False
 
 
 def attention_block(x, filters):
@@ -256,11 +325,11 @@ def unet3d_attention(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), 
     # quality
     quality = Lambda(computeQuality, name="lambda_quality")([binConv, roiConv])
 
-    model = tf.keras.models.Model(inputs=input_img, outputs=(binConv, curve, mask_vol))
+    end_of_steady_state = end_of_steady_state_head(curve)
 
-    opt = tf.keras.optimizers.Adam(learning_rate=0.001)
+    model = tf.keras.models.Model(inputs=input_img, outputs=(binConv, curve, mask_vol, end_of_steady_state))
 
-    model.compile(optimizer=opt, loss={"vf" : [loss_huber]}, metrics = {"vf" : [quality_ultimate]})
+    compile_vif_model(model)
 
     return model
 
@@ -321,11 +390,11 @@ def unet3d_modified_attention(img_size = (None, None, None), kernel_size_ao=(3, 
     # quality
     quality = Lambda(computeQuality, name="lambda_quality")([binConv, roiConv])
 
-    model = tf.keras.models.Model(inputs=input_img, outputs=(binConv, curve, mask_vol))
+    end_of_steady_state = end_of_steady_state_head(curve)
 
-    opt = tf.keras.optimizers.Adam(learning_rate=0.001)
+    model = tf.keras.models.Model(inputs=input_img, outputs=(binConv, curve, mask_vol, end_of_steady_state))
 
-    model.compile(optimizer=opt, loss={"vf" : [loss_huber]}, metrics = {"vf" : [quality_ultimate]})
+    compile_vif_model(model)
 
     return model
 
@@ -385,10 +454,10 @@ def unet3d_best(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kerne
     # quality
     quality = Lambda(computeQuality, name="lambda_quality")([binConv, roiConv])
 
-    model = tf.keras.models.Model(inputs=input_img, outputs=(binConv, curve, mask_vol))
+    end_of_steady_state = end_of_steady_state_head(curve)
 
-    opt = tf.keras.optimizers.Adam(learning_rate=0.001)
+    model = tf.keras.models.Model(inputs=input_img, outputs=(binConv, curve, mask_vol, end_of_steady_state))
 
-    model.compile(optimizer=opt, loss={"vf" : [loss_huber]}, metrics = {"vf" : [quality_ultimate]})
+    compile_vif_model(model)
 
     return model

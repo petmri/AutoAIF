@@ -21,6 +21,7 @@ os.environ['TF_CUDNN_DETERMINISTIC'] = '1'
 # CODE ABOVE IS FOR REPRODUCIBILITY
 
 import argparse
+import json
 import datetime
 import time
 # tf.compat.v1.logging.set_verbosity(tf.compat.v1.logging.ERROR)
@@ -64,10 +65,22 @@ def inference_mode(args, file):
     print('Loading model')
     model = unet3d_best(img_size = (X_DIM, Y_DIM, Z_DIM, T_DIM))
     model.trainable = False
-    model.load_weights(args.model_weight_path)
+    has_end_ss = load_vif_weights(model, args.model_weight_path)
 
     print('Prediction')
-    y_pred_mask, y_pred_vf, _ = model.predict(vol_pre)
+    y_pred = model.predict(vol_pre)
+    if isinstance(y_pred, dict):
+        y_pred_mask = y_pred['cast']
+        y_pred_vf = y_pred['vf']
+        y_pred_end_ss = y_pred['end_of_steady_state']
+    else:
+        y_pred_mask, y_pred_vf, _, y_pred_end_ss = y_pred
+    if has_end_ss:
+        end_ss_frac = float(y_pred_end_ss[0, 0])
+        # the model works on T_DIM resampled frames; report the index in the input's own frames
+        n_frames = volume_data.shape[3]
+        end_ss_idx = int(np.round(end_ss_frac * (n_frames - 1)))
+        print(f'Predicted end of baseline: frame {end_ss_idx} of {n_frames} (0-indexed)')
     # y_pred_mask = y_pred_mask > 0.95
     y_pred_mask = y_pred_mask.astype(float)
 
@@ -89,6 +102,9 @@ def inference_mode(args, file):
         file = file.split('/')[-1]
         path = args.input_path[:-len(file)-5]
     nib.save(mask_img, args.save_output_path+ '/' + file + '_float_mask.nii')
+    if has_end_ss:
+        with open(os.path.join(args.save_output_path, file + '_steady_state.json'), 'w', encoding='utf-8') as f:
+            json.dump({'SteadyStateEndTimeIndex': end_ss_idx, 'NumTimePoints': n_frames}, f, indent=2)
     top20 = np.argsort(mask, axis=None)[-20:]
     if top20.all() > 0.9:
         # save top 20 voxels as aif
@@ -132,6 +148,9 @@ def inference_mode(args, file):
         plt.xticks(fontsize=19)
         baseline = get_baseline_from_curve(vf[0])
         plt.plot(x, vf[0] / baseline, 'r', label='Auto', lw=3)
+        if has_end_ss:
+            # x here is the resampled axis, so place the line on it rather than at end_ss_idx
+            plt.axvline(end_ss_frac * (T_DIM - 1), color='orange', linestyle='--', lw=2, label='Pred end of baseline')
         # plot manual mask if it exists
         if os.path.isfile(mask_dir + '/' + file + '.nii') or os.path.isfile(path + '/aif.nii'):
             if os.path.isfile(mask_dir + '/' + file + '.nii'):
@@ -324,7 +343,7 @@ def training_model(args, hparams=None):
         os.makedirs(os.path.join(DATASET_DIR, 'test', 'masks'))
         for img in test_set:
             img_path = os.path.join(DATASET_DIR, img.replace('/', '/images/'))
-            mask_path = os.path.join(DATASET_DIR, img.replace('/', '/masks/').replace('desc-hmc_DCE', 'desc-AIF_mask'))
+            mask_path = os.path.join(DATASET_DIR, img.replace('/', '/masks/').replace('desc-hmc_DCE', 'label-AIF_mask'))
             os.system(f'cp {img_path} {os.path.join(DATASET_DIR, "test", "images")}')
             os.system(f'cp {mask_path} {os.path.join(DATASET_DIR, "test", "masks")}')
 
@@ -368,17 +387,23 @@ def training_model(args, hparams=None):
     
     # if TFRecords directory does not exist or is empty, write TFRecords
     TFRecord_path = os.path.join(DATASET_DIR,'TFRecords')
+    if args.rebuild_tfrecords == 1 and os.path.exists(TFRecord_path):
+        print('Rebuilding TFRecords to include updated labels.')
+        for tfrecord_file in os.listdir(TFRecord_path):
+            if tfrecord_file.endswith('.tfrecords'):
+                os.remove(os.path.join(TFRecord_path, tfrecord_file))
+
     if not os.path.exists(TFRecord_path) or not os.listdir(TFRecord_path):
-        os.mkdir(TFRecord_path)
+        os.makedirs(TFRecord_path, exist_ok=True)
         imgs = [os.path.join(DATASET_DIR, img.replace('/', '/images/')) for img in train_set]
-        masks = [os.path.join(DATASET_DIR, mask.replace('/', '/masks/').replace('desc-hmc_DCE', 'desc-AIF_mask')) for mask in train_set]
+        masks = [os.path.join(DATASET_DIR, mask.replace('/', '/masks/').replace('desc-hmc_DCE', 'label-AIF_mask')) for mask in train_set]
         assert len(imgs) == len(masks)
         for i in range(len(imgs)):
             assert imgs[i].split('/')[-1].split('_')[0] == masks[i].split('/')[-1].split('_')[0]
         write_records(imgs, masks, 1, f'{TFRecord_path}/train')
 
         imgs = [os.path.join(DATASET_DIR, img.replace('/', '/images/')) for img in val_set]
-        masks = [os.path.join(DATASET_DIR, mask.replace('/', '/masks/').replace('desc-hmc_DCE', 'desc-AIF_mask')) for mask in val_set]
+        masks = [os.path.join(DATASET_DIR, mask.replace('/', '/masks/').replace('desc-hmc_DCE', 'label-AIF_mask')) for mask in val_set]
         assert len(imgs) == len(masks)
         for i in range(len(imgs)):
             assert imgs[i].split('/')[-1].split('_')[0] == masks[i].split('/')[-1].split('_')[0]
@@ -386,13 +411,15 @@ def training_model(args, hparams=None):
 
     train_records=[os.path.join(TFRecord_path, f) for f in os.listdir(TFRecord_path) if f.startswith('train') and f.endswith('.tfrecords')]
     val_records=[os.path.join(TFRecord_path, f) for f in os.listdir(TFRecord_path) if f.startswith('val') and f.endswith('.tfrecords')]
+    if not tfrecords_are_current(sorted(train_records)) or not tfrecords_are_current(sorted(val_records)):
+        raise RuntimeError(f'TFRecords in {TFRecord_path} are out of date (missing steady-state labels or wrong dtype), rerun with --rebuild_tfrecords 1')
 
-    train_data = get_batched_dataset(train_records, batch_size=batch_size, shuffle_size=50)
+    train_data = get_batched_dataset(train_records, batch_size=batch_size, shuffle_size=10)
     val_data = get_batched_dataset(val_records, batch_size=batch_size, shuffle_size=1)
 
     model_path = os.path.join(args.save_checkpoint_path,'model_weight_huber1.h5')
     
-    reduce_lr = tf.keras.callbacks.ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=10, min_lr=1e-15)
+    reduce_lr = tf.keras.callbacks.ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=7, min_lr=1e-15)
     early_stop = tf.keras.callbacks.EarlyStopping(monitor='val_loss', patience=40)
     save_model = tf.keras.callbacks.ModelCheckpoint(model_path, verbose=1, monitor='val_loss', save_best_only=True)
     if args.mode == "hp_tuning":
@@ -439,6 +466,7 @@ if __name__== "__main__":
     parser.add_argument("--batch_size", type=int, default=1, help="batch size")
     parser.add_argument("--input_folder", type=str, default=" ", help="path of the folder to be evaluated")
     parser.add_argument("--save_image", type=int, default=0, help="save the vascular function as image")
+    parser.add_argument("--rebuild_tfrecords", type=int, default=0, help="set to 1 to delete and rewrite the TFRecords (required after the record format changes)")
 
     args = parser.parse_args()
 

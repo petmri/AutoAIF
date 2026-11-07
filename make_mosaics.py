@@ -34,7 +34,7 @@ from utils_vif import *
 from aif_metric import *
 
 # List of model weight paths
-model_paths = ['/media/network_mriphysics/USC-PPG/AI_training/weights/good_ones?/run2_fullMAE/model_weight_huber1.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/good_ones?/run2_fullMAE/model_weight_attn.h5']
+model_paths = ['/media/network_mriphysics/USC-PPG/AI_training/weights/newmasks_ss/model_weight_huber1.h5']
 
 # strip the model weight paths to get the model names
 model_names = [path.split('/')[-2] for path in model_paths]
@@ -42,7 +42,7 @@ print(model_names)
 
 # Path to image folder
 image_folder = '/media/network_mriphysics/USC-PPG/AI_training/loos_model/test/images'
-output_folder = '/media/network_mriphysics/USC-PPG/AI_training/results/test_score'
+output_folder = '/media/network_mriphysics/USC-PPG/AI_training/results/end_ss'
 
 def process_image(image_path):
     # Load image
@@ -54,6 +54,7 @@ def process_image(image_path):
     masks = []
     peak_index = []
     for i, model_weight in enumerate(model_paths):
+        print(i, model_weight)
         # see if we can extract the kernel sizes from the model name
         # if model_names[i].startswith('run-'):
         #     kernel_sizes = model_names[i].split('-')[-2:]
@@ -66,15 +67,17 @@ def process_image(image_path):
         #                     kernel_size_body = kernel_sizes[1])
         # else:
         if "huber" in model_names[i]:
-            model = unet3d_huber(img_size = (X_DIM, Y_DIM, Z_DIM, T_DIM))
+            model = unet3d_best(img_size = (X_DIM, Y_DIM, Z_DIM, T_DIM))
         elif "mMAE" in model_names[i]:
             model = unet3d_mae(img_size = (X_DIM, Y_DIM, Z_DIM, T_DIM))
         elif "selfattn" in model_names[i]:
             model = unet3d_selfattn(img_size = (X_DIM, Y_DIM, Z_DIM, T_DIM))
+        else:
+            model = unet3d_best(img_size = (X_DIM, Y_DIM, Z_DIM, T_DIM))
         model.trainable = False
-        model.load_weights(model_weight)
+        load_vif_weights(model, model_weight)
 
-        y_pred_mask, y_pred_vf, _ = model.predict(vol_pre)
+        y_pred_mask, y_pred_vf = model.predict(vol_pre)[:2]
         y_pred_mask = y_pred_mask.astype(float)
 
         mask = resize_mask(y_pred_mask, volume_data)
@@ -115,20 +118,20 @@ def process_image(image_path):
     for i, vf in enumerate(vfs):
 #         plt.title('Vascular Function (VF): ' + image_path)
         # set axis titles
-        plt.xlabel('Number of DCE-MRI repetition', fontsize=30)
-        plt.ylabel('Normalized signal intensity', fontsize=30)
-        plt.yticks(fontsize=30)
-        plt.xticks(fontsize=30)
+        plt.xlabel('Number of DCE-MRI repetition', fontsize=50)
+        plt.ylabel('Signal Intensity', fontsize=50)
+        plt.yticks(fontsize=50)
+        plt.xticks(fontsize=50)
         # text of ultimate quality
         # get avg baseline (points before peak and change <75% of first point)
         baseline = get_baseline_from_curve(vf[0])
         qual = tf.get_static_value(quality_ultimate_new(vf[0] / baseline))
         quals[model_names[i]] = qual
-        plt.text(10, 1+0.25*(i+1), 'ult: ' + str(round(qual, 2)), fontsize=10, color=colors[i])
-        plt.text(15, 1+0.25*(i+1), 'ptm: ' + str(round(tf.get_static_value(quality_peak_new(vf[0] / baseline)), 2)), fontsize=10, color=colors[i])
-        plt.text(20, 1+0.25*(i+1), 'tail: ' + str(round(tf.get_static_value(quality_tail_new(vf[0] / baseline)), 2)), fontsize=10, color=colors[i])
-        plt.text(25, 1+0.25*(i+1), 'btm: ' + str(round(tf.get_static_value(quality_base_to_mean_new(vf[0] / baseline)), 2)), fontsize=10, color=colors[i])
-        plt.text(30, 1+0.25*(i+1), 'AT: ' + str(round(tf.get_static_value(quality_peak_time_new(vf[0] / baseline)), 2)), fontsize=10, color=colors[i])
+        # plt.text(10, 1+0.25*(i+1), 'ult: ' + str(round(qual, 2)), fontsize=10, color=colors[i])
+        # plt.text(15, 1+0.25*(i+1), 'ptm: ' + str(round(tf.get_static_value(quality_peak_new(vf[0] / baseline)), 2)), fontsize=10, color=colors[i])
+        # plt.text(20, 1+0.25*(i+1), 'tail: ' + str(round(tf.get_static_value(quality_tail_new(vf[0] / baseline)), 2)), fontsize=10, color=colors[i])
+        # plt.text(25, 1+0.25*(i+1), 'btm: ' + str(round(tf.get_static_value(quality_base_to_mean_new(vf[0] / baseline)), 2)), fontsize=10, color=colors[i])
+        # plt.text(30, 1+0.25*(i+1), 'AT: ' + str(round(tf.get_static_value(quality_peak_time_new(vf[0] / baseline)), 2)), fontsize=10, color=colors[i])
         # plt.text(35, 1+0.25*(i+1), 'peak: ' + str(round(np.max(vf[0] / baseline), 2)), fontsize=10, color=colors[i])
         # plt.text(40, 1+0.25*(i+1), 'mean: ' + str(round(np.mean(vf[0] / baseline), 2)), fontsize=10, color=colors[i])
         # plt.text(45, 1+0.25*(i+1), 'first pt: ' + str(round(np.mean((vf[0] / baseline)[0]), 2)), fontsize=10, color=colors[i])
@@ -142,7 +145,7 @@ def process_image(image_path):
     mask_dir = mask_dir + '/masks'
     file = image_path.split('/')[-1].split('.')[0]
     mask_file = image_path.split('/')[-1].split('.')[0]
-    mask_file = mask_file.replace('desc-hmc_DCE', 'desc-AIF_mask')
+    mask_file = mask_file.replace('desc-hmc_DCE', 'label-AIF_mask')
     path = image_path[:-len(image_path.split('/')[-1])-1]
     manual = []
     # plot manual curve if it exists
@@ -171,18 +174,18 @@ def process_image(image_path):
         manual = intensities / baseline
         plt.plot(x, intensities / baseline, 'b', label='Manual', lw=3)
         quals['Manual'] = tf.get_static_value(quality_ultimate_new(intensities / baseline))
-        plt.text(10, 1, 'ult: ' + str(round(tf.get_static_value(quality_ultimate_new(intensities / baseline)), 2)), fontsize=10, color='b')
-        plt.text(15, 1, 'ptm: ' + str(round(tf.get_static_value(quality_peak_new(intensities / baseline)), 2)), fontsize=10, color='b')
-        plt.text(20, 1, 'tail: ' + str(round(tf.get_static_value(quality_tail_new(intensities / baseline)), 2)), fontsize=10, color='b')
-        plt.text(25, 1, 'btm: ' + str(round(tf.get_static_value(quality_base_to_mean_new(intensities / baseline)), 2)), fontsize=10, color='b')
-        plt.text(30, 1, 'AT: ' + str(round(tf.get_static_value(quality_peak_time_new(intensities / baseline)), 2)), fontsize=10, color='b')
+        # plt.text(10, 1, 'ult: ' + str(round(tf.get_static_value(quality_ultimate_new(intensities / baseline)), 2)), fontsize=10, color='b')
+        # plt.text(15, 1, 'ptm: ' + str(round(tf.get_static_value(quality_peak_new(intensities / baseline)), 2)), fontsize=10, color='b')
+        # plt.text(20, 1, 'tail: ' + str(round(tf.get_static_value(quality_tail_new(intensities / baseline)), 2)), fontsize=10, color='b')
+        # plt.text(25, 1, 'btm: ' + str(round(tf.get_static_value(quality_base_to_mean_new(intensities / baseline)), 2)), fontsize=10, color='b')
+        # plt.text(30, 1, 'AT: ' + str(round(tf.get_static_value(quality_peak_time_new(intensities / baseline)), 2)), fontsize=10, color='b')
         # plt.text(35, 0.5+0.25*(len(vfs)+1), 'peak: ' + str(round(np.max(intensities / baseline), 2)), fontsize=10, color='b')
         # plt.text(40, 0.5+0.25*(len(vfs)+1), 'mean: ' + str(round(np.mean(intensities / baseline), 2)), fontsize=10, color='b')
         # plt.text(45, 0.5+0.25*(len(vfs)+1), 'first pt: ' + str(round(np.mean((intensities / baseline)[0]), 2)), fontsize=10, color='b')
         # plt.text(50, 0.5+0.25*(len(vfs)+1), 'last 20%: ' + str(round(np.mean((intensities / baseline)[:-20]), 2)), fontsize=10, color='b')
 
     
-    plt.legend(loc="upper right", fontsize=30)
+    plt.legend(loc="upper right", fontsize=50)
     plt.savefig(os.path.join(output_folder, file + '_curve.png'), bbox_inches="tight")
     plt.close()
 
@@ -261,6 +264,7 @@ manuals = []
 quals_to_process = {}
 qual_nans = {}
 for image in os.listdir(image_folder):
+    # if "1102075" in image:
     image_path = os.path.join(image_folder, image)
     manual, quals = process_image(image_path)
     manuals.append(manual)
@@ -270,15 +274,12 @@ for image in os.listdir(image_folder):
         # append to model's list of quals if not nan
         if model not in qual_nans.keys():
             qual_nans[model] = 0
-        # qual_nans[model] = 0
         if not np.isnan(quals[model]):
-            quals_to_process[model].append(quals[model])
+            quals_to_process[model].append({'filename': image, 'quality': quals[model]})
         else:
             if model not in qual_nans.keys():
                 qual_nans[model] = 0
             qual_nans[model] += 1
-        # quals[model].append(quals[model])
-        # np.append(quals[model], quals[model])
     
 # get mean of last manual 20%
 # manuals = np.array(manuals)
@@ -318,44 +319,52 @@ if len(manuals) > 0:
     # print(quals_to_process)
 
 for model in quals_to_process.keys():
-    print(model, 'Mean:', round(np.mean(quals_to_process[model]), 2), 'sd:', round(np.std(quals_to_process[model]), 2), 'nans:', qual_nans[model], '5th%:', round(np.percentile(quals_to_process[model], 5), 2))
+    print(model, 'Mean:', round(np.mean([q['quality'] for q in quals_to_process[model]]), 2), 
+          'sd:', round(np.std([q['quality'] for q in quals_to_process[model]]), 2), 
+          'nans:', qual_nans[model], 
+          '5th%:', round(np.percentile([q['quality'] for q in quals_to_process[model]], 5), 2))
 
     with open(os.path.join(output_folder, 'model_qualities.txt'), 'w') as f:
         for model in quals_to_process.keys():
-            f.write(f"{model} Mean: {round(np.mean(quals_to_process[model]), 2)} sd: {round(np.std(quals_to_process[model]), 2)} nans: {qual_nans[model]} 5th%: {round(np.percentile(quals_to_process[model], 5), 2)}\n")
+            f.write(f"{model} Mean: {round(np.mean([q['quality'] for q in quals_to_process[model]]), 2)} "
+                    f"sd: {round(np.std([q['quality'] for q in quals_to_process[model]]), 2)} "
+                    f"nans: {qual_nans[model]} "
+                    f"5th%: {round(np.percentile([q['quality'] for q in quals_to_process[model]], 5), 2)}\n")
 
-            # Save quals_to_process to a CSV file
-            csv_path = os.path.join(output_folder, 'model_qualities.csv')
-            with open(csv_path, 'w', newline='') as csvfile:
-                fieldnames = ['Model', 'Mean', 'Standard Deviation', 'NaNs', '5th Percentile']
-                writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+    # Save quals_to_process to a CSV file
+    csv_path = os.path.join(output_folder, 'model_qualities.csv')
+    with open(csv_path, 'w', newline='') as csvfile:
+        fieldnames = ['Model', 'Mean', 'Standard Deviation', 'NaNs', '5th Percentile']
+        writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
 
-                writer.writeheader()
-                for model in quals_to_process.keys():
-                    writer.writerow({
-                        'Model': model,
-                        'Mean': round(np.mean(quals_to_process[model]), 2),
-                        'Standard Deviation': round(np.std(quals_to_process[model]), 2),
-                        'NaNs': qual_nans[model],
-                        '5th Percentile': round(np.percentile(quals_to_process[model], 5), 2)
-                    })
+        writer.writeheader()
+        for model in quals_to_process.keys():
+            writer.writerow({
+                'Model': model,
+                'Mean': round(np.mean([q['quality'] for q in quals_to_process[model]]), 2),
+                'Standard Deviation': round(np.std([q['quality'] for q in quals_to_process[model]]), 2),
+                'NaNs': qual_nans[model],
+                '5th Percentile': round(np.percentile([q['quality'] for q in quals_to_process[model]], 5), 2)
+            })
 
-            print("Qualities saved to CSV:", csv_path)
-            # Save each element of quals_to_process to a CSV file
-            csv_path = os.path.join(output_folder, 'model_qualities_individual.csv')
-            with open(csv_path, 'w', newline='') as csvfile:
-                fieldnames = ['Model', 'Quality']
-                writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+    print("Qualities saved to CSV:", csv_path)
 
-                writer.writeheader()
-                for model in quals_to_process.keys():
-                    for quality in quals_to_process[model]:
-                        writer.writerow({
-                            'Model': model,
-                            'Quality': quality
-                        })
+    # Save each element of quals_to_process to a CSV file
+    csv_path = os.path.join(output_folder, 'model_qualities_individual.csv')
+    with open(csv_path, 'w', newline='') as csvfile:
+        fieldnames = ['Model', 'Filename', 'Quality']
+        writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
 
-            print("Individual qualities saved to CSV:", csv_path)
+        writer.writeheader()
+        for model in quals_to_process.keys():
+            for quality in quals_to_process[model]:
+                writer.writerow({
+                    'Model': model,
+                    'Filename': quality['filename'],  # Extract filename directly from the dictionary
+                    'Quality': quality['quality']
+                })
+
+    print("Individual qualities saved to CSV:", csv_path)
 
 # Path to the folder containing the individual result images
 results_folder = output_folder

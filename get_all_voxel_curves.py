@@ -36,37 +36,37 @@ def custom_argmax(array):
     return max_index
 
 @njit
-def quality_peak_new(y_pred):
+def quality_peak(y_pred):
     peak_ratio = custom_max(y_pred) / custom_mean(y_pred)
     # return peak_ratio * (100 / 2.190064)
-    return (1 / (1 + np.e**(-3.5*peak_ratio+7.5)))*(100/1)
+    return (1 / (1 + np.e**(-3.5*peak_ratio+7.5)))*(100/0.4499714351078607)
 
 @njit
-def quality_tail_new(y_pred):
+def quality_tail(y_pred):
     end_idx = int(len(y_pred) * 0.2)
     end_mean = custom_mean(y_pred[-end_idx:])
     end_ratio = end_mean / y_pred[0]
     # quality = (1 - np.e ** (end_ratio / (1.1 * custom_mean(y_pred))))
     quality = (1 - (end_ratio / (1.1 * custom_mean(y_pred))) ** 2)
-    return quality * (100 / 0.7194740924786208)
+    return quality * (100 / 0.33436023529043213)
 
 @njit
-def quality_base_to_mean_new(y_pred):
-    return (1 - (y_pred[0] / custom_mean(y_pred)) ** 2) * (100 / 0.886713712992177)
+def quality_base_to_mean(y_pred):
+    return (1 - (y_pred[0] / custom_mean(y_pred)) ** 2) * (100 / 0.8831850876454762)
 
 @njit
-def quality_peak_time_new(y_pred):
+def quality_peak_time(y_pred):
     peak_time = custom_argmax(y_pred)
     num_timeslices = len(y_pred)
     qpt = (num_timeslices - peak_time) / num_timeslices
-    return qpt * (100 / 0.9107566964285715)
+    return qpt * (100 / 0.9081383928571428)
 
 @njit
 def quality_ultimate_new(y_pred):
-    peak_ratio = quality_peak_new(y_pred)
-    end_ratio = quality_tail_new(y_pred)
-    base_to_mean = quality_base_to_mean_new(y_pred)
-    peak_time = quality_peak_time_new(y_pred)
+    peak_ratio = quality_peak(y_pred)
+    end_ratio = quality_tail(y_pred)
+    base_to_mean = quality_base_to_mean(y_pred)
+    peak_time = quality_peak_time(y_pred)
 
     return peak_ratio * 0.3 + end_ratio * 0.3 + base_to_mean * 0.3 + peak_time * 0.1
 
@@ -134,10 +134,10 @@ for idx in zip(*top_indices):
     # expand figure size
     plt.figure(figsize=(10, 5))
     plt.plot(curve)
-    peak = quality_peak_new(curve)
-    tail = quality_tail_new(curve)
-    btm = quality_base_to_mean_new(curve)
-    at = quality_peak_time_new(curve)
+    peak = quality_peak(curve)
+    tail = quality_tail(curve)
+    btm = quality_base_to_mean(curve)
+    at = quality_peak_time(curve)
     ult = quality_ultimate_new(curve)
     plt.title(f"voxel: {idx}, ult: {ult}, ptm: {peak}, tail: {tail}, btm: {btm}, at: {at}", fontsize=8)
     plt.savefig(f"ult_{np.floor(ult)}_voxel_{i}_{j}_{k}.png")
