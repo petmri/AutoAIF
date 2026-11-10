@@ -34,7 +34,7 @@ from utils_vif import *
 from aif_metric import *
 
 # List of model weight paths
-model_paths = ['/media/network_mriphysics/USC-PPG/AI_training/weights/newmasks_ss/model_weight_huber1.h5']
+model_paths = ['/media/network_mriphysics/USC-PPG/AI_training/weights/update/model_weight_huber1.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/tryagain/model_weight_huber1.h5']
 
 # strip the model weight paths to get the model names
 model_names = [path.split('/')[-2] for path in model_paths]
@@ -118,7 +118,7 @@ def process_image(image_path):
     for i, vf in enumerate(vfs):
 #         plt.title('Vascular Function (VF): ' + image_path)
         # set axis titles
-        plt.xlabel('Number of DCE-MRI repetition', fontsize=50)
+        plt.xlabel('Frame', fontsize=50)
         plt.ylabel('Signal Intensity', fontsize=50)
         plt.yticks(fontsize=50)
         plt.xticks(fontsize=50)

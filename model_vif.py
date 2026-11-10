@@ -8,15 +8,12 @@ np.random.seed(0)
 random.seed(0)
 os.environ['PYTHONHASHSEED'] = str(0)
 
-tf.config.experimental.enable_op_determinism()
-
 def seed_worker(worker_id):
     worker_seed = int(tf.random.uniform(shape=[], maxval=2**32, dtype=tf.int64))
     np.random.seed(worker_seed)
     random.seed(worker_seed)
-os.environ['TF_DETERMINISTIC_OPS'] = '1'
-os.environ['TF_CUDNN_DETERMINISTIC'] = '1'
 # CODE ABOVE IS FOR REPRODUCIBILITY
+# op determinism is opt-in (main_vif.py --deterministic 1) because it slows the Conv3D gradients
 
 import aif_metric as aif
 from tensorflow import keras
@@ -165,9 +162,32 @@ def steadyStateFeatures(curve):
 
 def end_of_steady_state_head(curve):
     # predicts the end of baseline as a fraction of the (resampled) time axis
-    features = Lambda(steadyStateFeatures, name='steady_state_features')(curve)
-    features = Dense(64, activation='relu')(features)
-    return Dense(1, activation='sigmoid', name='end_of_steady_state')(features)
+    features = Lambda(steadyStateFeatures, name='steady_state_features', dtype='float32')(curve)
+    features = Dense(64, activation='relu', dtype='float32')(features)
+    return Dense(1, activation='sigmoid', name='end_of_steady_state', dtype='float32')(features)
+
+
+def vif_outputs(input_img, features):
+    """
+    output tail shared by the unet3d_* models: mask, curve, mask volume and end of steady state.
+    every layer here runs in float32, so the whole-volume sums in computeCurve/getVolume
+    don't overflow when the rest of the network runs in mixed precision
+    """
+    conv8 = Conv3D(1, (1, 1, 1), activation='sigmoid', dtype='float32')(features)
+    # normalization
+    conv8 = Lambda(normalizeOutput, name='normalization', dtype='float32')(conv8)
+    # make binary mask (actually is float, values 0-1)
+    binConv = Lambda(castTensor, name="cast", dtype='float32')(conv8)
+    # pred AIF = original img SI * "binary mask"
+    roiConv = Lambda(ROIs, name="roi", dtype='float32')([input_img, binConv])
+    # sum of pred AIF / binary mask voxels
+    curve = Lambda(computeCurve, name="vf", dtype='float32')([binConv, roiConv])
+    # count volume
+    mask_vol = Lambda(getVolume, name="vol", dtype='float32')(binConv)
+
+    end_of_steady_state = end_of_steady_state_head(curve)
+
+    return binConv, curve, mask_vol, end_of_steady_state
 
 
 def loss_steady_state(y_true, y_pred):
@@ -308,24 +328,7 @@ def unet3d_attention(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), 
     conv7_2 = Conv3D(32, kernel_size_ao, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(conv7_1)
     conv7_2 = tf.keras.layers.GroupNormalization(groups=-1)(conv7_2)
 
-    conv8 = Conv3D(1, (1, 1, 1), activation='sigmoid')(conv7_2)
-    # normalization
-    conv8 = Lambda(normalizeOutput, name='normalization')(conv8)
-
-    # make binary mask (actually is float, values 0-1)
-    binConv = Lambda(castTensor, name="cast")(conv8)
-    # defining ROIs
-    # pred AIF = original img SI * "binary mask"
-    roiConv = Lambda(ROIs, name="roi")([input_img, binConv])
-    # compute curve
-    # sum of pred AIF / binary mask voxels
-    curve = Lambda(computeCurve, name="vf")([binConv, roiConv])
-    # count volume
-    mask_vol = Lambda(getVolume, name="vol")(binConv)
-    # quality
-    quality = Lambda(computeQuality, name="lambda_quality")([binConv, roiConv])
-
-    end_of_steady_state = end_of_steady_state_head(curve)
+    binConv, curve, mask_vol, end_of_steady_state = vif_outputs(input_img, conv7_2)
 
     model = tf.keras.models.Model(inputs=input_img, outputs=(binConv, curve, mask_vol, end_of_steady_state))
 
@@ -373,24 +376,7 @@ def unet3d_modified_attention(img_size = (None, None, None), kernel_size_ao=(3, 
     conv7_2 = Conv3D(32, kernel_size_ao, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(conv7_1)
     conv7_2 = tf.keras.layers.GroupNormalization(groups=-1)(conv7_2)
 
-    conv8 = Conv3D(1, (1, 1, 1), activation='sigmoid')(conv7_2)
-    # normalization
-    conv8 = Lambda(normalizeOutput, name='normalization')(conv8)
-
-    # make binary mask (actually is float, values 0-1)
-    binConv = Lambda(castTensor, name="cast")(conv8)
-    # defining ROIs
-    # pred AIF = original img SI * "binary mask"
-    roiConv = Lambda(ROIs, name="roi")([input_img, binConv])
-    # compute curve
-    # sum of pred AIF / binary mask voxels
-    curve = Lambda(computeCurve, name="vf")([binConv, roiConv])
-    # count volume
-    mask_vol = Lambda(getVolume, name="vol")(binConv)
-    # quality
-    quality = Lambda(computeQuality, name="lambda_quality")([binConv, roiConv])
-
-    end_of_steady_state = end_of_steady_state_head(curve)
+    binConv, curve, mask_vol, end_of_steady_state = vif_outputs(input_img, conv7_2)
 
     model = tf.keras.models.Model(inputs=input_img, outputs=(binConv, curve, mask_vol, end_of_steady_state))
 
@@ -437,24 +423,7 @@ def unet3d_best(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kerne
     conv7_2 = Conv3D(32, kernel_size_ao, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(conv7_1)
     conv7_2 = tf.keras.layers.GroupNormalization(groups=-1)(conv7_2)
 
-    conv8 = Conv3D(1, (1, 1, 1), activation='sigmoid')(conv7_2)
-    # normalization
-    conv8 = Lambda(normalizeOutput, name='normalization')(conv8)
-
-    # make binary mask (actually is float, values 0-1)
-    binConv = Lambda(castTensor, name="cast")(conv8)
-    # defining ROIs
-    # pred AIF = original img SI * "binary mask"
-    roiConv = Lambda(ROIs, name="roi")([input_img, binConv])
-    # compute curve
-    # sum of pred AIF / binary mask voxels
-    curve = Lambda(computeCurve, name="vf")([binConv, roiConv])
-    # count volume
-    mask_vol = Lambda(getVolume, name="vol")(binConv)
-    # quality
-    quality = Lambda(computeQuality, name="lambda_quality")([binConv, roiConv])
-
-    end_of_steady_state = end_of_steady_state_head(curve)
+    binConv, curve, mask_vol, end_of_steady_state = vif_outputs(input_img, conv7_2)
 
     model = tf.keras.models.Model(inputs=input_img, outputs=(binConv, curve, mask_vol, end_of_steady_state))
 

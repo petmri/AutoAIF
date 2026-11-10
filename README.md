@@ -67,6 +67,16 @@ To train the model you can run:
     python main_vif.py --mode training --dataset_path /path/to/dataset/ \
     --save_checkpoint_path  /path/to/save/save_weight/
 
+The TFRecords are read in full every epoch (~35 GB), so if the dataset is on a network share, write them to local disk with `--tfrecord_path`. On a 1 GbE share, reading them made training about 6x slower:
+
+    python main_vif.py --mode training --dataset_path /path/to/dataset/ \
+    --save_checkpoint_path /path/to/save/save_weight/ --tfrecord_path /local/disk/TFRecords
+
+Records written by an older version of the code are detected at startup; rebuild them with `--rebuild_tfrecords 1`.
+Training uses bfloat16 mixed precision by default (`--mixed_precision 0` for float32). float16 is not used because this network's activations overflow it.
+Runs are not bit-for-bit reproducible by default; `--deterministic 1` makes them reproducible at ~10-30% slower steps.
+Each epoch the val loss is also computed per site (`val_loss_<site>` in TensorBoard, the history and `log.txt`). Besides `model_weight_huber1.h5` (best pooled val loss), `model_weight_huber1_worst_site.h5` keeps the epoch whose worst site had the lowest loss. This adds ~10 s per epoch.
+
 To see what other options there are, simply run
 ```python
 python main_vif.py -h

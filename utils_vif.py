@@ -9,15 +9,12 @@ np.random.seed(0)
 random.seed(0)
 os.environ['PYTHONHASHSEED'] = str(0)
 
-tf.config.experimental.enable_op_determinism()
-
 def seed_worker(worker_id):
     worker_seed = int(tf.random.uniform(shape=[], maxval=2**32, dtype=tf.int64))
     np.random.seed(worker_seed)
     random.seed(worker_seed)
-os.environ['TF_DETERMINISTIC_OPS'] = '1'
-os.environ['TF_CUDNN_DETERMINISTIC'] = '1'
 # CODE ABOVE IS FOR REPRODUCIBILITY
+# op determinism is opt-in (main_vif.py --deterministic 1) because it slows the Conv3D gradients
 
 import nibabel as nib
 import random
@@ -34,7 +31,10 @@ T_DIM = 32
 # label value for scans without a steady-state annotation (masked out of the loss)
 STEADY_STATE_MISSING = -1.0
 # bump when the TFRecord contents change so stale records are caught before training
-TFRECORD_VERSION = 2
+TFRECORD_VERSION = 3
+# images are stored as float16 (values are min-max normalized to [0, 1]) to halve read time
+TFRECORD_IMAGE_DTYPE = tf.float16
+TFRECORD_COMPRESSION = "GZIP"
 
 def preprocessing(vol):
     
@@ -212,7 +212,7 @@ def serialize_example(img: str, mask: str) -> tf.train.Example:
 
     feature = {
         # 'label': _float_feature(label),
-        'image_raw': _bytes_feature(tf.io.serialize_tensor(vol_crop).numpy()),
+        'image_raw': _bytes_feature(tf.io.serialize_tensor(vol_crop.astype(np.float16)).numpy()),
         # 'mask': _bytes_feature(tf.io.serialize_tensor(mask).numpy())
         # 'curve': _ndarray_feature(intensities),
         'curve': _bytes_feature(tf.io.serialize_tensor(intensities).numpy()),
@@ -236,7 +236,7 @@ def write_records(niis, masks, n_per_record: int, outfile: str) -> None:
         print(f"writing record {i} of {n_records-1}")
         with tf.io.TFRecordWriter(
                 f"{outfile}_{i:0>3}-of-{n_records-1:0>3}.tfrecords", 
-            options= tf.io.TFRecordOptions(compression_type="GZIP")
+            options= tf.io.TFRecordOptions(compression_type=TFRECORD_COMPRESSION)
         ) as writer:
             for nii, mask in zip(niis[shard:shard+n_per_record], masks[shard:shard+n_per_record]):
                 example = serialize_example(img=nii, mask=mask)
@@ -247,13 +247,14 @@ def tfrecords_are_current(files) -> bool:
     """check the first record was written by the current serialize_example"""
     if not files:
         return False
-    record = next(iter(tf.data.TFRecordDataset(files[0], compression_type="GZIP")))
+    record = next(iter(tf.data.TFRecordDataset(files[0], compression_type=TFRECORD_COMPRESSION)))
     feature = tf.train.Example.FromString(record.numpy()).features.feature
     return 'record_version' in feature and feature['record_version'].int64_list.value[0] == TFRECORD_VERSION
 
 
 def parse_1_example(example) -> tf.Tensor:
-    X = tf.io.parse_tensor(example['image_raw'], out_type=tf.float32)
+    # stays float16 through shuffle/batch to save host memory; get_batched_dataset casts it
+    X = tf.io.parse_tensor(example['image_raw'], out_type=TFRECORD_IMAGE_DTYPE)
     curve = tf.io.parse_tensor(example['curve'], out_type=tf.float32)
     X = tf.ensure_shape(X, (X_DIM, Y_DIM, Z_DIM, T_DIM))
     curve = tf.ensure_shape(curve, (T_DIM,))
@@ -285,19 +286,44 @@ def decode_example(record_bytes)-> dict:
     return example
 
 def get_batched_dataset(files, batch_size: int = 32, shuffle_size: int=1024) -> tf.data.Dataset:
+    # each example is ~134 MB, so every buffered element is expensive: parallelism and buffers are
+    # fixed rather than AUTOTUNE'd, because autotune grows its buffers toward half of host RAM
+    # (per dataset) once the pipeline outpaces the GPU, which got training OOM-killed at 27 GB.
+    # 2 readers decode ~11 scans/s, well ahead of a ~3 steps/s GPU.
+    # each file holds one scan and list_files reshuffles the file order every pass, so the shuffle
+    # buffer adds little randomness; each slot costs ~134 MB of host RAM.
     dataset = (
         tf.data.Dataset.list_files(files) # note shuffling is on by default
-        .flat_map(lambda x: tf.data.TFRecordDataset(x, compression_type="GZIP", num_parallel_reads=tf.data.AUTOTUNE))
-        .map(decode_example, num_parallel_calls=tf.data.AUTOTUNE)
-        .map(parse_1_example, num_parallel_calls=tf.data.AUTOTUNE)
+        # read and decompress two files at once; flat_map (one at a time) can't keep up with the GPU
+        .interleave(lambda x: tf.data.TFRecordDataset(x, compression_type=TFRECORD_COMPRESSION),
+                    cycle_length=2, block_length=1, num_parallel_calls=2)
+        .map(lambda record: parse_1_example(decode_example(record)), num_parallel_calls=2)
         # .cache()  # remove if all examples don't fit in memory (note interaction with shuffling of files, above)
         .shuffle(shuffle_size)
         .repeat()
-        .batch(batch_size, num_parallel_calls=tf.data.AUTOTUNE)
-        .prefetch(tf.data.AUTOTUNE)
+        .batch(batch_size)
+        .map(lambda X, y: (tf.cast(X, tf.float32), y))
+        .prefetch(2)
     )
-    # tf.data.TFRecordDataset(files, compression_type="GZIP", num_parallel_reads=8)
-    return dataset
+    options = tf.data.Options()
+    options.autotune.enabled = False
+    options.experimental_optimization.inject_prefetch = False
+    return dataset.with_options(options)
+
+def get_eval_dataset(files, batch_size: int = 1) -> tf.data.Dataset:
+    """one ordered, unshuffled, non-repeating pass over files (for model.evaluate)"""
+    dataset = (
+        # 4 readers: gzip decoding is single-threaded per file and ~0.4 s per scan
+        tf.data.TFRecordDataset(sorted(files), compression_type=TFRECORD_COMPRESSION, num_parallel_reads=4)
+        .map(lambda record: parse_1_example(decode_example(record)))
+        .batch(batch_size)
+        .map(lambda X, y: (tf.cast(X, tf.float32), y))
+        .prefetch(1)
+    )
+    options = tf.data.Options()
+    options.autotune.enabled = False
+    options.experimental_optimization.inject_prefetch = False
+    return dataset.with_options(options)
 
 def get_baseline_from_curve(curve):
     peak_index = np.argmax(curve)

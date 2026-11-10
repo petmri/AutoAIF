@@ -10,15 +10,12 @@ np.random.seed(0)
 random.seed(0)
 os.environ['PYTHONHASHSEED'] = str(0)
 
-tf.config.experimental.enable_op_determinism()
-
 def seed_worker(worker_id):
     worker_seed = int(tf.random.uniform(shape=[], maxval=2**32, dtype=tf.int64))
     np.random.seed(worker_seed)
     random.seed(worker_seed)
-os.environ['TF_DETERMINISTIC_OPS'] = '1'
-os.environ['TF_CUDNN_DETERMINISTIC'] = '1'
 # CODE ABOVE IS FOR REPRODUCIBILITY
+# op determinism is opt-in (main_vif.py --deterministic 1) because it slows the Conv3D gradients
 
 import argparse
 import json
@@ -246,6 +243,36 @@ class logcallback(tf.keras.callbacks.Callback):
         with open(self.log_file, 'a') as f:
             f.write("Lowest loss: " + str(self.lowest_loss))
             f.write('\n')
+
+# per-site validation loss
+class SiteValLoss(tf.keras.callbacks.Callback):
+    """
+    evaluates each site's val records separately at the end of every epoch and adds
+    val_loss_<site> and val_loss_worst_site (the highest site loss) to the epoch logs.
+    must come first in the callback list so ModelCheckpoint, TensorBoard, History and
+    logcallback see the new keys.
+    """
+    def __init__(self, site_records, batch_size, log_file):
+        super().__init__()
+        self.site_records = site_records  # {site: [record paths]}
+        self.batch_size = batch_size
+        self.log_file = log_file
+        self.lowest_worst = np.inf
+
+    def on_epoch_end(self, epoch, logs=None):
+        site_loss = {}
+        for site, records in self.site_records.items():
+            result = self.model.evaluate(get_eval_dataset(records, self.batch_size), verbose=0, return_dict=True)
+            site_loss[site] = float(result['loss'])
+            logs[f'val_loss_{site}'] = site_loss[site]
+        worst_site = max(site_loss, key=site_loss.get)
+        logs['val_loss_worst_site'] = site_loss[worst_site]
+        summary = ", ".join(f"{s}: {l:.1f}" for s, l in site_loss.items())
+        print(f"\nval_loss by site: {summary} (worst: {worst_site})")
+        if site_loss[worst_site] < self.lowest_worst:
+            self.lowest_worst = site_loss[worst_site]
+            with open(self.log_file, 'a') as f:
+                f.write(f"New lowest worst-site loss: {self.lowest_worst} ({worst_site})\n")
             
             
 def get_subject_data(site_path):
@@ -386,7 +413,8 @@ def training_model(args, hparams=None):
         batch_size = args.batch_size
     
     # if TFRecords directory does not exist or is empty, write TFRecords
-    TFRecord_path = os.path.join(DATASET_DIR,'TFRecords')
+    # records are read every epoch, so keep them on local disk when the dataset is on a network share
+    TFRecord_path = args.tfrecord_path if args.tfrecord_path.strip() else os.path.join(DATASET_DIR,'TFRecords')
     if args.rebuild_tfrecords == 1 and os.path.exists(TFRecord_path):
         print('Rebuilding TFRecords to include updated labels.')
         for tfrecord_file in os.listdir(TFRecord_path):
@@ -412,16 +440,33 @@ def training_model(args, hparams=None):
     train_records=[os.path.join(TFRecord_path, f) for f in os.listdir(TFRecord_path) if f.startswith('train') and f.endswith('.tfrecords')]
     val_records=[os.path.join(TFRecord_path, f) for f in os.listdir(TFRecord_path) if f.startswith('val') and f.endswith('.tfrecords')]
     if not tfrecords_are_current(sorted(train_records)) or not tfrecords_are_current(sorted(val_records)):
-        raise RuntimeError(f'TFRecords in {TFRecord_path} are out of date (missing steady-state labels or wrong dtype), rerun with --rebuild_tfrecords 1')
+        raise RuntimeError(f'TFRecords in {TFRecord_path} are out of date (written by an older serialize_example), rerun with --rebuild_tfrecords 1')
 
-    train_data = get_batched_dataset(train_records, batch_size=batch_size, shuffle_size=10)
+    train_data = get_batched_dataset(train_records, batch_size=batch_size, shuffle_size=50)
     val_data = get_batched_dataset(val_records, batch_size=batch_size, shuffle_size=1)
 
+    # val records are written in val_set order (val_000 is val_set[0]), so the index gives the site
+    log_file = os.path.join(args.save_checkpoint_path,'log.txt')
+    callbacks_site = []
+    if len(val_records) == len(val_set):
+        site_records = {}
+        for record, scan in zip(sorted(val_records), val_set):
+            site_records.setdefault(scan.split('/')[0], []).append(record)
+        print("Val scans per site:", {site: len(records) for site, records in site_records.items()})
+        callbacks_site = [SiteValLoss(site_records, batch_size, log_file)]
+    else:
+        print(f"WARNING: {len(val_records)} val records but {len(val_set)} val scans; the records are from a different split, "
+              "so per-site val loss is off (rerun with --rebuild_tfrecords 1)")
+
     model_path = os.path.join(args.save_checkpoint_path,'model_weight_huber1.h5')
-    
+
     reduce_lr = tf.keras.callbacks.ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=7, min_lr=1e-15)
     early_stop = tf.keras.callbacks.EarlyStopping(monitor='val_loss', patience=40)
     save_model = tf.keras.callbacks.ModelCheckpoint(model_path, verbose=1, monitor='val_loss', save_best_only=True)
+    if callbacks_site:
+        # second checkpoint: the epoch whose worst site did best
+        worst_site_path = os.path.join(args.save_checkpoint_path,'model_weight_huber1_worst_site.h5')
+        callbacks_site.append(tf.keras.callbacks.ModelCheckpoint(worst_site_path, verbose=1, monitor='val_loss_worst_site', mode='min', save_best_only=True))
     if args.mode == "hp_tuning":
         log_dir = "logs/hp_tuning/" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     else:
@@ -429,9 +474,9 @@ def training_model(args, hparams=None):
     tensorboard_callback = tf.keras.callbacks.TensorBoard(log_dir=log_dir, histogram_freq=1, profile_batch="70, 80")
 
     if args.mode == "hp_tuning":
-        callbackscallbac  = [save_model, reduce_lr, early_stop, tensorboard_callback, hp.KerasCallback(log_dir, hparams), logcallback(os.path.join(args.save_checkpoint_path,'log.txt'))]
+        callbackscallbac  = callbacks_site + [save_model, reduce_lr, early_stop, tensorboard_callback, hp.KerasCallback(log_dir, hparams), logcallback(log_file)]
     else:
-        callbackscallbac  = [save_model, reduce_lr, early_stop, timecallback(), tensorboard_callback, logcallback(os.path.join(args.save_checkpoint_path,'log.txt'))]
+        callbackscallbac  = callbacks_site + [save_model, reduce_lr, early_stop, timecallback(), tensorboard_callback, logcallback(log_file)]
 
     print('Training')
     history = model.fit(
@@ -467,8 +512,20 @@ if __name__== "__main__":
     parser.add_argument("--input_folder", type=str, default=" ", help="path of the folder to be evaluated")
     parser.add_argument("--save_image", type=int, default=0, help="save the vascular function as image")
     parser.add_argument("--rebuild_tfrecords", type=int, default=0, help="set to 1 to delete and rewrite the TFRecords (required after the record format changes)")
+    parser.add_argument("--tfrecord_path", type=str, default=" ", help="folder for the TFRecords (default: <dataset_path>/TFRecords); local disk is much faster than a network share")
+    parser.add_argument("--deterministic", type=int, default=0, help="set to 1 for bit-reproducible runs (slower Conv3D gradients)")
+    parser.add_argument("--mixed_precision", type=int, default=1, help="train with bfloat16 compute and float32 outputs/loss (training modes only)")
 
     args = parser.parse_args()
+
+    # both must be set before any model is built
+    if args.deterministic == 1:
+        os.environ['TF_DETERMINISTIC_OPS'] = '1'
+        os.environ['TF_CUDNN_DETERMINISTIC'] = '1'
+        tf.config.experimental.enable_op_determinism()
+    if args.mixed_precision == 1 and args.mode in ("training", "hp_tuning"):
+        # bfloat16, not float16: this network's activations exceed float16's range (~6.5e4)
+        tf.keras.mixed_precision.set_global_policy('mixed_bfloat16')
 
     if args.mode == "inference":
         print('Mode:', args.mode)
