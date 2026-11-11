@@ -34,11 +34,35 @@ from utils_vif import *
 from aif_metric import *
 
 # List of model weight paths
-model_paths = ['/media/network_mriphysics/USC-PPG/AI_training/weights/update/model_weight_huber1.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/tryagain/model_weight_huber1.h5']
+model_paths = ['/media/network_mriphysics/USC-PPG/AI_training/weights/update/model_weight_huber1.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/tryagain/model_weight_huber1.h5',
+               '/media/network_mriphysics/USC-PPG/AI_training/weights/data_aug/model_weight_huber1.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/data_aug/model_weight_huber1_worst_site.h5']
 
-# strip the model weight paths to get the model names
-model_names = [path.split('/')[-2] for path in model_paths]
+def model_label(path):
+    """
+    name a weight file by its run folder; when one folder has several weight files,
+    add the file's suffix (model_weight_huber1.h5 -> best, ..._worst_site.h5 -> worst_site)
+    """
+    run_dir = os.path.dirname(path)
+    run = os.path.basename(run_dir)
+    if sum(os.path.dirname(p) == run_dir for p in model_paths) == 1:
+        return run
+    stem = os.path.splitext(os.path.basename(path))[0]
+    suffix = stem.replace('model_weight_huber1', '').strip('_') or 'best'
+    return f'{run}_{suffix}'
+
+model_names = [model_label(path) for path in model_paths]
+assert len(set(model_names)) == len(model_names), f'model names are not unique: {model_names}'
 print(model_names)
+
+# build and load each model once instead of once per image
+models = {}
+def get_model(i):
+    if i not in models:
+        model = unet3d_best(img_size = (X_DIM, Y_DIM, Z_DIM, T_DIM))
+        model.trainable = False
+        load_vif_weights(model, model_paths[i])
+        models[i] = model
+    return models[i]
 
 # Path to image folder
 image_folder = '/media/network_mriphysics/USC-PPG/AI_training/loos_model/test/images'
@@ -54,28 +78,8 @@ def process_image(image_path):
     masks = []
     peak_index = []
     for i, model_weight in enumerate(model_paths):
-        print(i, model_weight)
-        # see if we can extract the kernel sizes from the model name
-        # if model_names[i].startswith('run-'):
-        #     kernel_sizes = model_names[i].split('-')[-2:]
-        #     kernel_sizes = [kernel_size[1:-1].split(',') for kernel_size in kernel_sizes]
-        #     kernel_sizes = [[int(size) for size in kernel_size] for kernel_size in kernel_sizes]
-        #     model = unet3d(img_size = (X_DIM, Y_DIM, Z_DIM, T_DIM),
-        #                     learning_rate = 1e-3,
-        #                     learning_decay = 1e-9,
-        #                     kernel_size_ao = kernel_sizes[0],
-        #                     kernel_size_body = kernel_sizes[1])
-        # else:
-        if "huber" in model_names[i]:
-            model = unet3d_best(img_size = (X_DIM, Y_DIM, Z_DIM, T_DIM))
-        elif "mMAE" in model_names[i]:
-            model = unet3d_mae(img_size = (X_DIM, Y_DIM, Z_DIM, T_DIM))
-        elif "selfattn" in model_names[i]:
-            model = unet3d_selfattn(img_size = (X_DIM, Y_DIM, Z_DIM, T_DIM))
-        else:
-            model = unet3d_best(img_size = (X_DIM, Y_DIM, Z_DIM, T_DIM))
-        model.trainable = False
-        load_vif_weights(model, model_weight)
+        print(i, model_names[i], model_weight)
+        model = get_model(i)
 
         y_pred_mask, y_pred_vf = model.predict(vol_pre)[:2]
         y_pred_mask = y_pred_mask.astype(float)
@@ -185,7 +189,7 @@ def process_image(image_path):
         # plt.text(50, 0.5+0.25*(len(vfs)+1), 'last 20%: ' + str(round(np.mean((intensities / baseline)[:-20]), 2)), fontsize=10, color='b')
 
     
-    plt.legend(loc="upper right", fontsize=50)
+    plt.legend(loc="upper right", fontsize=20)
     plt.savefig(os.path.join(output_folder, file + '_curve.png'), bbox_inches="tight")
     plt.close()
 
@@ -206,9 +210,11 @@ def process_image(image_path):
         aif_mask = np.rot90(aif_mask, k=1, axes=(0,1))
         # Binarize the mask
         aif_mask = (aif_mask > 0).astype(np.uint8)
-        # add to first index of masks and model_names
+    mask_names = list(model_names)
+    if os.path.isfile(mask_dir + '/' + mask_file + '.nii.gz'):
+        # add to first index of masks and mask_names
         masks.insert(0, aif_mask)
-        model_names.insert(0, 'Manual')
+        mask_names.insert(0, 'Manual')
 
     for i, mask in enumerate(masks):
 
@@ -220,12 +226,12 @@ def process_image(image_path):
             z_roi = 0
         z_rois.append(z_roi)
 
-        # rotate mask 90 degrees counter-clockwise
-        if i > 0:
+        # rotate mask 90 degrees counter-clockwise (the manual mask already was)
+        if mask_names[i] != 'Manual':
             mask = np.rot90(mask, k=1, axes=(0,1))
         # plot mask from each model
         plt.figure(figsize=(15,5), dpi=125)
-        plt.title(file + ' ' + model_names[i])
+        plt.title(file + ' ' + mask_names[i])
         # text top left saying % of voxels in slice
         plt.text(5, 15, str(np.round(np.sum(mask[:,:,z_roi]) / (np.round(np.sum(mask))) * 100, 1)) + '% of ' + str(int(np.round(np.sum(mask)))) + ' voxels in slice ' + str(z_roi), fontsize=14, color='white')
         plt.axis('off')
@@ -243,20 +249,19 @@ def process_image(image_path):
             manual_cmap = mcolors.LinearSegmentedColormap.from_list('custom cmap', [(0, 0, 0, 0), 'blue'])
             plt.imshow(aif_mask[:,:,z_roi], cmap=manual_cmap)
         
-        if model_names[i] != 'Manual':
+        if mask_names[i] != 'Manual':
             cmap = mcolors.LinearSegmentedColormap.from_list('custom cmap', [(0, 0, 0, 0), 'red'])
             plt.imshow(mask[:,:,z_roi], cmap=cmap, alpha=1)
         
         # If manual and auto mask overlap, color the overlap yellow
-        if os.path.isfile(mask_dir + '/' + mask_file + '.nii.gz') and model_names[i] != 'Manual':
+        if os.path.isfile(mask_dir + '/' + mask_file + '.nii.gz') and mask_names[i] != 'Manual':
             overlap = np.logical_and(aif_mask[:,:,z_roi].squeeze(), mask[:,:,z_roi].squeeze())
             overlap_cmap = mcolors.LinearSegmentedColormap.from_list('custom cmap', [(0, 0, 0, 0), 'yellow'])
             plt.imshow(overlap, cmap=overlap_cmap, alpha=1)
         
-        plt.savefig(os.path.join(output_folder, file + '_' + model_names[i] + '_mask.png'), bbox_inches="tight")
+        plt.savefig(os.path.join(output_folder, file + '_' + mask_names[i] + '_mask.png'), bbox_inches="tight")
         plt.close()
     print('Saved masked image at:', output_folder + '/' + file + '_mask.png')
-    model_names.pop(0)
     return manual, quals
 
 
@@ -318,53 +323,51 @@ if len(manuals) > 0:
     # print(manual_qpt)
     # print(quals_to_process)
 
-for model in quals_to_process.keys():
-    print(model, 'Mean:', round(np.mean([q['quality'] for q in quals_to_process[model]]), 2), 
-          'sd:', round(np.std([q['quality'] for q in quals_to_process[model]]), 2), 
-          'nans:', qual_nans[model], 
-          '5th%:', round(np.percentile([q['quality'] for q in quals_to_process[model]], 5), 2))
+def summarize(model):
+    q = np.array([x['quality'] for x in quals_to_process[model]])
+    q1, median, q3 = np.percentile(q, [25, 50, 75])
+    return {'Model': model,
+            'Mean': round(np.mean(q), 2),
+            'Standard Deviation': round(np.std(q), 2),
+            'Median': round(median, 2),
+            'Q1': round(q1, 2),
+            'Q3': round(q3, 2),
+            'IQR': round(q3 - q1, 2),
+            'NaNs': qual_nans[model],
+            '5th Percentile': round(np.percentile(q, 5), 2)}
 
-    with open(os.path.join(output_folder, 'model_qualities.txt'), 'w') as f:
-        for model in quals_to_process.keys():
-            f.write(f"{model} Mean: {round(np.mean([q['quality'] for q in quals_to_process[model]]), 2)} "
-                    f"sd: {round(np.std([q['quality'] for q in quals_to_process[model]]), 2)} "
-                    f"nans: {qual_nans[model]} "
-                    f"5th%: {round(np.percentile([q['quality'] for q in quals_to_process[model]], 5), 2)}\n")
+summaries = [summarize(model) for model in quals_to_process.keys()]
+with open(os.path.join(output_folder, 'model_qualities.txt'), 'w') as f:
+    for r in summaries:
+        line = (f"{r['Model']} Mean: {r['Mean']} sd: {r['Standard Deviation']} "
+                f"Median: {r['Median']} IQR: {r['IQR']} [{r['Q1']}, {r['Q3']}] "
+                f"nans: {r['NaNs']} 5th%: {r['5th Percentile']}")
+        print(line)
+        f.write(line + '\n')
 
-    # Save quals_to_process to a CSV file
-    csv_path = os.path.join(output_folder, 'model_qualities.csv')
-    with open(csv_path, 'w', newline='') as csvfile:
-        fieldnames = ['Model', 'Mean', 'Standard Deviation', 'NaNs', '5th Percentile']
-        writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+# Save the summary per model to a CSV file
+csv_path = os.path.join(output_folder, 'model_qualities.csv')
+with open(csv_path, 'w', newline='') as csvfile:
+    writer = csv.DictWriter(csvfile, fieldnames=list(summaries[0].keys()))
+    writer.writeheader()
+    writer.writerows(summaries)
+print("Qualities saved to CSV:", csv_path)
 
-        writer.writeheader()
-        for model in quals_to_process.keys():
+# Save each element of quals_to_process to a CSV file
+csv_path = os.path.join(output_folder, 'model_qualities_individual.csv')
+with open(csv_path, 'w', newline='') as csvfile:
+    fieldnames = ['Model', 'Filename', 'Quality']
+    writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+
+    writer.writeheader()
+    for model in quals_to_process.keys():
+        for quality in quals_to_process[model]:
             writer.writerow({
                 'Model': model,
-                'Mean': round(np.mean([q['quality'] for q in quals_to_process[model]]), 2),
-                'Standard Deviation': round(np.std([q['quality'] for q in quals_to_process[model]]), 2),
-                'NaNs': qual_nans[model],
-                '5th Percentile': round(np.percentile([q['quality'] for q in quals_to_process[model]], 5), 2)
+                'Filename': quality['filename'],
+                'Quality': quality['quality']
             })
-
-    print("Qualities saved to CSV:", csv_path)
-
-    # Save each element of quals_to_process to a CSV file
-    csv_path = os.path.join(output_folder, 'model_qualities_individual.csv')
-    with open(csv_path, 'w', newline='') as csvfile:
-        fieldnames = ['Model', 'Filename', 'Quality']
-        writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
-
-        writer.writeheader()
-        for model in quals_to_process.keys():
-            for quality in quals_to_process[model]:
-                writer.writerow({
-                    'Model': model,
-                    'Filename': quality['filename'],  # Extract filename directly from the dictionary
-                    'Quality': quality['quality']
-                })
-
-    print("Individual qualities saved to CSV:", csv_path)
+print("Individual qualities saved to CSV:", csv_path)
 
 # Path to the folder containing the individual result images
 results_folder = output_folder
@@ -372,10 +375,13 @@ results_folder = output_folder
 # Output path for the final mosaic image
 curve_mosaic_path = results_folder + "/curve_mosaic.png"
 
+# subjects processed in this run
+subjects = [image.split('.')[0] for image in os.listdir(image_folder)]
+# sort by subject number
+subjects.sort(key=lambda f: int(''.join(filter(str.isdigit, f))))
+
 # Get a list of all result image file paths
-result_curve_paths = [os.path.join(results_folder, filename) for filename in os.listdir(results_folder) if filename.endswith("curve.png")]
-# sort the list by subject
-result_curve_paths.sort(key=lambda f: int(''.join(filter(str.isdigit, f)))) 
+result_curve_paths = [os.path.join(results_folder, subject + '_curve.png') for subject in subjects]
 
 # Determine the number of images per row in the mosaic
 images_per_row = 5  # You can adjust this based on your preference
@@ -403,18 +409,14 @@ curve_mosaic.save(curve_mosaic_path)
 print("Curve mosaic image created:", curve_mosaic_path)
 
 # Now do the same for the masked images, but one subject at a time
-# get subject names
-subjects = [os.path.basename(path) for path in os.listdir(image_folder)]
-subjects = [subject.split('.')[0] for subject in subjects]
-
 for subject in subjects:
     # Output path for the mask mosaics
     mosaic_path = results_folder + "/" + subject + "_mosaic.png"
 
     # Get a list of all result image file paths
-    result_paths = [os.path.join(results_folder, filename) for filename in os.listdir(results_folder) if (filename.startswith(subject) and filename.endswith("mask.png"))]
-    # sort the list by model name
-    result_paths.sort(key=lambda f: f.split('_')[-2])
+    # Manual first (if there is one), then the models in model_paths order
+    result_paths = [os.path.join(results_folder, f'{subject}_{name}_mask.png') for name in ['Manual'] + model_names]
+    result_paths = [path for path in result_paths if os.path.isfile(path)]
 
     # Determine the number of images per row in the mosaic
     images_per_row = len(model_names)+1  # You can adjust this based on your preference
@@ -445,7 +447,7 @@ for subject in subjects:
 mosaic_path = results_folder + "/mask_mosaic.png"
 
 # Get a list of all result image file paths
-result_paths = [os.path.join(results_folder, filename) for filename in os.listdir(results_folder) if not filename.startswith('curve') and filename.endswith("_mosaic.png")]
+result_paths = [os.path.join(results_folder, subject + '_mosaic.png') for subject in subjects]
 
 # Determine the number of images per row in the mosaic
 images_per_row = 3  # You can adjust this based on your preference

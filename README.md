@@ -75,6 +75,8 @@ The TFRecords are read in full every epoch (~35 GB), so if the dataset is on a n
 Records written by an older version of the code are detected at startup; rebuild them with `--rebuild_tfrecords 1`.
 Training uses bfloat16 mixed precision by default (`--mixed_precision 0` for float32). float16 is not used because this network's activations overflow it.
 Runs are not bit-for-bit reproducible by default; `--deterministic 1` makes them reproducible at ~10-30% slower steps.
+Training augments each scan on the GPU with random flips, in-plane axis swaps and intensity scaling (`--augment 0` to turn off); this does nothing at inference.
+Scans are drawn per site in proportion to (site's scan count)^`--site_balance`: the default 0.5 shifts the mix toward small sites without repeating their few patients as often as equal weighting (0) would; 1 keeps the natural mix.
 Each epoch the val loss is also computed per site (`val_loss_<site>` in TensorBoard, the history and `log.txt`). Besides `model_weight_huber1.h5` (best pooled val loss), `model_weight_huber1_worst_site.h5` keeps the epoch whose worst site had the lowest loss. This adds ~10 s per epoch.
 
 To see what other options there are, simply run

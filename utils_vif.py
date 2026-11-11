@@ -285,7 +285,31 @@ def decode_example(record_bytes)-> dict:
     )
     return example
 
-def get_batched_dataset(files, batch_size: int = 32, shuffle_size: int=1024) -> tf.data.Dataset:
+def site_sampling_weights(file_sites, site_balance: float) -> dict:
+    """
+    probability of drawing a scan from each site, proportional to (site's scan count) ** site_balance:
+    1 keeps the natural mix, 0 draws every site equally often, 0.5 is in between
+    """
+    counts = {}
+    for site in file_sites:
+        counts[site] = counts.get(site, 0) + 1
+    weights = {site: n ** site_balance for site, n in counts.items()}
+    total = sum(weights.values())
+    return {site: w / total for site, w in weights.items()}
+
+def training_file_names(files, file_sites=None, site_balance: float = 1.0) -> tf.data.Dataset:
+    """stream of record file names in random order, optionally rebalanced across sites"""
+    if file_sites is None or site_balance == 1.0:
+        return tf.data.Dataset.list_files(files) # note shuffling is on by default
+    # rebalance by drawing file names per site, so there's still only one reader pipeline
+    probabilities = site_sampling_weights(file_sites, site_balance)
+    sites = sorted(probabilities)
+    streams = [tf.data.Dataset.from_tensor_slices([f for f, s in zip(files, file_sites) if s == site])
+               .shuffle(len(files)).repeat() for site in sites]
+    return tf.data.Dataset.sample_from_datasets(streams, weights=[probabilities[s] for s in sites])
+
+def get_batched_dataset(files, batch_size: int = 32, shuffle_size: int=1024,
+                        file_sites=None, site_balance: float = 1.0) -> tf.data.Dataset:
     # each example is ~134 MB, so every buffered element is expensive: parallelism and buffers are
     # fixed rather than AUTOTUNE'd, because autotune grows its buffers toward half of host RAM
     # (per dataset) once the pipeline outpaces the GPU, which got training OOM-killed at 27 GB.
@@ -293,7 +317,7 @@ def get_batched_dataset(files, batch_size: int = 32, shuffle_size: int=1024) -> 
     # each file holds one scan and list_files reshuffles the file order every pass, so the shuffle
     # buffer adds little randomness; each slot costs ~134 MB of host RAM.
     dataset = (
-        tf.data.Dataset.list_files(files) # note shuffling is on by default
+        training_file_names(files, file_sites, site_balance)
         # read and decompress two files at once; flat_map (one at a time) can't keep up with the GPU
         .interleave(lambda x: tf.data.TFRecordDataset(x, compression_type=TFRECORD_COMPRESSION),
                     cycle_length=2, block_length=1, num_parallel_calls=2)

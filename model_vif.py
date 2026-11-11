@@ -167,6 +167,38 @@ def end_of_steady_state_head(curve):
     return Dense(1, activation='sigmoid', name='end_of_steady_state', dtype='float32')(features)
 
 
+class Augment3D(tf.keras.layers.Layer):
+    """
+    random training-time augmentation of a (batch, x, y, z, t) volume, one draw per batch:
+    flips along x, y and z, a swap of the two in-plane axes (with the flips that's all 8 in-plane
+    orientations) and a global intensity scale. the target curve is the mean intensity inside the
+    mask, so the flips and swap leave it unchanged, and the intensity scale cancels in loss_huber,
+    which divides each curve by its first frame. identity at inference (training=False) or when
+    enabled=False. no weights, so checkpoints load the same with or without it.
+    """
+    def __init__(self, enabled=True, scale_range=(0.8, 1.25), **kwargs):
+        kwargs.setdefault('dtype', 'float32')
+        super().__init__(**kwargs)
+        self.enabled = enabled
+        self.scale_range = scale_range
+
+    def call(self, x, training=None):
+        if not (self.enabled and training):
+            return x
+        u = tf.random.uniform((4,))
+        for i, axis in enumerate((1, 2, 3)):
+            x = tf.cond(u[i] < 0.5, lambda x=x, axis=axis: tf.reverse(x, [axis]), lambda x=x: x)
+        if x.shape[1] == x.shape[2]:
+            x = tf.cond(u[3] < 0.5, lambda: tf.transpose(x, [0, 2, 1, 3, 4]), lambda: x)
+        log_scale = tf.random.uniform((), np.log(self.scale_range[0]), np.log(self.scale_range[1]))
+        return x * tf.exp(log_scale)
+
+    def get_config(self):
+        config = super().get_config()
+        config.update({'enabled': self.enabled, 'scale_range': self.scale_range})
+        return config
+
+
 def vif_outputs(input_img, features):
     """
     output tail shared by the unet3d_* models: mask, curve, mask volume and end of steady state.
@@ -289,9 +321,11 @@ def modified_attention_block(x, filters):
     return out
 
 
-def unet3d_attention(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM):
+def unet3d_attention(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM, augment = False):
     
-    input_img = tf.keras.layers.Input((img_size[0], img_size[1], img_size[2], nchannels))
+    inputs = tf.keras.layers.Input((img_size[0], img_size[1], img_size[2], nchannels))
+    # training-time augmentation; the curve is computed from the augmented volume so it matches the mask
+    input_img = Augment3D(enabled=augment, name='augment')(inputs)
     
     # encoder
     conv1_1 = Conv3D(32, kernel_size_ao, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(input_img)
@@ -330,16 +364,18 @@ def unet3d_attention(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), 
 
     binConv, curve, mask_vol, end_of_steady_state = vif_outputs(input_img, conv7_2)
 
-    model = tf.keras.models.Model(inputs=input_img, outputs=(binConv, curve, mask_vol, end_of_steady_state))
+    model = tf.keras.models.Model(inputs=inputs, outputs=(binConv, curve, mask_vol, end_of_steady_state))
 
     compile_vif_model(model)
 
     return model
 
 
-def unet3d_modified_attention(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM):
+def unet3d_modified_attention(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM, augment = False):
     
-    input_img = tf.keras.layers.Input((img_size[0], img_size[1], img_size[2], nchannels))
+    inputs = tf.keras.layers.Input((img_size[0], img_size[1], img_size[2], nchannels))
+    # training-time augmentation; the curve is computed from the augmented volume so it matches the mask
+    input_img = Augment3D(enabled=augment, name='augment')(inputs)
     
     # encoder
     conv1_1 = Conv3D(32, kernel_size_ao, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(input_img)
@@ -378,16 +414,18 @@ def unet3d_modified_attention(img_size = (None, None, None), kernel_size_ao=(3, 
 
     binConv, curve, mask_vol, end_of_steady_state = vif_outputs(input_img, conv7_2)
 
-    model = tf.keras.models.Model(inputs=input_img, outputs=(binConv, curve, mask_vol, end_of_steady_state))
+    model = tf.keras.models.Model(inputs=inputs, outputs=(binConv, curve, mask_vol, end_of_steady_state))
 
     compile_vif_model(model)
 
     return model
 
     
-def unet3d_best(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM):
+def unet3d_best(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM, augment = False):
     
-    input_img = tf.keras.layers.Input((img_size[0], img_size[1], img_size[2], nchannels))
+    inputs = tf.keras.layers.Input((img_size[0], img_size[1], img_size[2], nchannels))
+    # training-time augmentation; the curve is computed from the augmented volume so it matches the mask
+    input_img = Augment3D(enabled=augment, name='augment')(inputs)
     
     # encoder
     conv1_1 = Conv3D(32, kernel_size_ao, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(input_img)
@@ -425,7 +463,7 @@ def unet3d_best(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kerne
 
     binConv, curve, mask_vol, end_of_steady_state = vif_outputs(input_img, conv7_2)
 
-    model = tf.keras.models.Model(inputs=input_img, outputs=(binConv, curve, mask_vol, end_of_steady_state))
+    model = tf.keras.models.Model(inputs=inputs, outputs=(binConv, curve, mask_vol, end_of_steady_state))
 
     compile_vif_model(model)
 

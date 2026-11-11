@@ -393,16 +393,17 @@ def training_model(args, hparams=None):
         model = unet3d_best( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM),
                         kernel_size_ao  = eval(hparams[HP_KERNEL_SIZE_FIRST_LAST]),
                         kernel_size_body= eval(hparams[HP_KERNEL_SIZE_BODY]),
+                        augment=args.augment == 1,
                         )
     elif args.model_name == "attn":
         print("Using attention with lr strategy")
-        model = unet3d_attention( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM))
+        model = unet3d_attention( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM), augment=args.augment == 1)
     elif args.model_name == "modified_attn":
         print("Using modified attention with lr strategy")
-        model = unet3d_modified_attention( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM))
+        model = unet3d_modified_attention( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM), augment=args.augment == 1)
     elif args.model_name == "best":
         print("Using best model")
-        model = unet3d_best( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM))
+        model = unet3d_best( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM), augment=args.augment == 1)
     
 #     keras.utils.plot_model(model, "model.png", show_shapes=True)
 
@@ -442,10 +443,21 @@ def training_model(args, hparams=None):
     if not tfrecords_are_current(sorted(train_records)) or not tfrecords_are_current(sorted(val_records)):
         raise RuntimeError(f'TFRecords in {TFRecord_path} are out of date (written by an older serialize_example), rerun with --rebuild_tfrecords 1')
 
-    train_data = get_batched_dataset(train_records, batch_size=batch_size, shuffle_size=50)
+    # records are written in split order (train_000 is train_set[0]), so a record's index gives its site
+    train_records = sorted(train_records)
+    train_sites = None
+    if args.site_balance != 1.0:
+        if len(train_records) == len(train_set):
+            train_sites = [scan.split('/')[0] for scan in train_set]
+            print(f"Site sampling probabilities (site_balance={args.site_balance}):",
+                  {site: round(p, 3) for site, p in site_sampling_weights(train_sites, args.site_balance).items()})
+        else:
+            print(f"WARNING: {len(train_records)} train records but {len(train_set)} train scans; the records are from a different split, "
+                  "so site balancing is off (rerun with --rebuild_tfrecords 1)")
+    train_data = get_batched_dataset(train_records, batch_size=batch_size, shuffle_size=50,
+                                     file_sites=train_sites, site_balance=args.site_balance)
     val_data = get_batched_dataset(val_records, batch_size=batch_size, shuffle_size=1)
 
-    # val records are written in val_set order (val_000 is val_set[0]), so the index gives the site
     log_file = os.path.join(args.save_checkpoint_path,'log.txt')
     callbacks_site = []
     if len(val_records) == len(val_set):
@@ -514,6 +526,8 @@ if __name__== "__main__":
     parser.add_argument("--rebuild_tfrecords", type=int, default=0, help="set to 1 to delete and rewrite the TFRecords (required after the record format changes)")
     parser.add_argument("--tfrecord_path", type=str, default=" ", help="folder for the TFRecords (default: <dataset_path>/TFRecords); local disk is much faster than a network share")
     parser.add_argument("--deterministic", type=int, default=0, help="set to 1 for bit-reproducible runs (slower Conv3D gradients)")
+    parser.add_argument("--augment", type=int, default=1, help="random flips, in-plane transposes and intensity scaling during training (0 to turn off)")
+    parser.add_argument("--site_balance", type=float, default=0.5, help="draw training scans per site in proportion to (site's scan count)**site_balance: 1 = natural mix, 0 = every site equally, 0.5 = in between")
     parser.add_argument("--mixed_precision", type=int, default=1, help="train with bfloat16 compute and float32 outputs/loss (training modes only)")
 
     args = parser.parse_args()
