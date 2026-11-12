@@ -321,48 +321,60 @@ def modified_attention_block(x, filters):
     return out
 
 
-def unet3d_attention(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM, augment = False):
-    
+NORM_GROUPS = 8
+
+
+def conv_block(x, filters, kernel_size, norm, legacy_norm=False):
+    """
+    two 3D convs.
+    norm='all': conv -> GroupNorm(NORM_GROUPS) -> LeakyReLU for each conv; GroupNorm suits batch size 1
+        and keeps activations in range in every block.
+    norm='legacy': the layout of checkpoints trained before that, kept so they still load: convs with a
+        built-in LeakyReLU and, where legacy_norm is set, a per-channel GroupNorm after the second conv.
+    """
+    for _ in range(2):
+        if norm == 'all':
+            x = Conv3D(filters, kernel_size, padding='same', use_bias=False)(x)
+            x = tf.keras.layers.GroupNormalization(groups=NORM_GROUPS)(x)
+            x = keras.layers.LeakyReLU(negative_slope=0.3)(x)
+        else:
+            x = Conv3D(filters, kernel_size, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(x)
+    if norm == 'legacy' and legacy_norm:
+        x = tf.keras.layers.GroupNormalization(groups=-1)(x)
+    return x
+
+
+def unet3d(img_size, kernel_size_ao, kernel_size_body, nchannels, augment, norm, bottleneck_filters, bottleneck_block=None):
+    """3-level 3D U-Net shared by the unet3d_* models; bottleneck_block(x, filters) optionally follows the bottleneck"""
+    if norm not in ('all', 'legacy'):
+        raise ValueError(f"norm must be 'all' or 'legacy', not {norm!r}")
+
     inputs = tf.keras.layers.Input((img_size[0], img_size[1], img_size[2], nchannels))
     # training-time augmentation; the curve is computed from the augmented volume so it matches the mask
     input_img = Augment3D(enabled=augment, name='augment')(inputs)
-    
+
     # encoder
-    conv1_1 = Conv3D(32, kernel_size_ao, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(input_img)
-    conv1_2 = Conv3D(32, kernel_size_ao, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(conv1_1)
-    conv1_2 = tf.keras.layers.GroupNormalization(groups=-1)(conv1_2)
-    pool1 = MaxPool3D(pool_size=(2, 2, 2))(conv1_2)
+    conv1 = conv_block(input_img, 32, kernel_size_ao, norm, legacy_norm=True)
+    pool1 = MaxPool3D(pool_size=(2, 2, 2))(conv1)
+    conv2 = conv_block(pool1, 64, kernel_size_body, norm)
+    pool2 = MaxPool3D(pool_size=(2, 2, 2))(conv2)
+    conv3 = conv_block(pool2, 128, kernel_size_body, norm, legacy_norm=True)
+    pool3 = MaxPool3D(pool_size=(2, 2, 2))(conv3)
 
-    conv2_1 = Conv3D(64, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(pool1)
-    conv2_2 = Conv3D(64, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(conv2_1)
-    pool2 = MaxPool3D(pool_size=(2, 2, 2))(conv2_2)
-
-    conv3_1 = Conv3D(128, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(pool2)
-    conv3_2 = Conv3D(128, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(conv3_1)
-    conv3_2 = tf.keras.layers.GroupNormalization(groups=-1)(conv3_2)
-    pool3 = MaxPool3D(pool_size=(2, 2, 2))(conv3_2)
-
-    # botleneck
-    conv4_1 = Conv3D(256, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(pool3)
-    conv4_2 = Conv3D(256, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(conv4_1)
-    conv4_2 = attention_block(conv4_2, 256)
+    # bottleneck
+    conv4 = conv_block(pool3, bottleneck_filters, kernel_size_body, norm)
+    if bottleneck_block is not None:
+        conv4 = bottleneck_block(conv4, bottleneck_filters)
 
     # decoder
-    up1_1 = concatenate([UpSampling3D(size=(2, 2, 2))(conv4_2), conv3_2],axis=-1)
-    conv5_1 = Conv3D(128, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(up1_1)
-    conv5_2 = Conv3D(128, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(conv5_1)
-    conv5_2 = tf.keras.layers.GroupNormalization(groups=-1)(conv5_2)
+    up1 = concatenate([UpSampling3D(size=(2, 2, 2))(conv4), conv3], axis=-1)
+    conv5 = conv_block(up1, 128, kernel_size_body, norm, legacy_norm=True)
+    up2 = concatenate([UpSampling3D(size=(2, 2, 2))(conv5), conv2], axis=-1)
+    conv6 = conv_block(up2, 64, kernel_size_body, norm)
+    up3 = concatenate([UpSampling3D(size=(2, 2, 2))(conv6), conv1], axis=-1)
+    conv7 = conv_block(up3, 32, kernel_size_ao, norm, legacy_norm=True)
 
-    up2_1 = concatenate([UpSampling3D(size=(2, 2, 2))(conv5_2), conv2_2],axis=-1)
-    conv6_1 = Conv3D(64, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(up2_1)
-    conv6_2 = Conv3D(64, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(conv6_1)
-
-    up3_1 = concatenate([UpSampling3D(size=(2, 2, 2))(conv6_2), conv1_2],axis=-1)
-    conv7_1 = Conv3D(32, kernel_size_ao, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(up3_1)
-    conv7_2 = Conv3D(32, kernel_size_ao, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(conv7_1)
-    conv7_2 = tf.keras.layers.GroupNormalization(groups=-1)(conv7_2)
-
-    binConv, curve, mask_vol, end_of_steady_state = vif_outputs(input_img, conv7_2)
+    binConv, curve, mask_vol, end_of_steady_state = vif_outputs(input_img, conv7)
 
     model = tf.keras.models.Model(inputs=inputs, outputs=(binConv, curve, mask_vol, end_of_steady_state))
 
@@ -371,100 +383,33 @@ def unet3d_attention(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), 
     return model
 
 
-def unet3d_modified_attention(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM, augment = False):
-    
-    inputs = tf.keras.layers.Input((img_size[0], img_size[1], img_size[2], nchannels))
-    # training-time augmentation; the curve is computed from the augmented volume so it matches the mask
-    input_img = Augment3D(enabled=augment, name='augment')(inputs)
-    
-    # encoder
-    conv1_1 = Conv3D(32, kernel_size_ao, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(input_img)
-    conv1_2 = Conv3D(32, kernel_size_ao, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(conv1_1)
-    conv1_2 = tf.keras.layers.GroupNormalization(groups=-1)(conv1_2)
-    pool1 = MaxPool3D(pool_size=(2, 2, 2))(conv1_2)
+def unet3d_attention(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM, augment = False, norm = 'all'):
+    return unet3d(img_size, kernel_size_ao, kernel_size_body, nchannels, augment, norm,
+                  bottleneck_filters=256, bottleneck_block=attention_block)
 
-    conv2_1 = Conv3D(64, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(pool1)
-    conv2_2 = Conv3D(64, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(conv2_1)
-    pool2 = MaxPool3D(pool_size=(2, 2, 2))(conv2_2)
 
-    conv3_1 = Conv3D(128, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(pool2)
-    conv3_2 = Conv3D(128, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(conv3_1)
-    conv3_2 = tf.keras.layers.GroupNormalization(groups=-1)(conv3_2)
-    pool3 = MaxPool3D(pool_size=(2, 2, 2))(conv3_2)
+def unet3d_modified_attention(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM, augment = False, norm = 'all'):
+    return unet3d(img_size, kernel_size_ao, kernel_size_body, nchannels, augment, norm,
+                  bottleneck_filters=256, bottleneck_block=modified_attention_block)
 
-    # botleneck
-    conv4_1 = Conv3D(256, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(pool3)
-    conv4_2 = Conv3D(256, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(conv4_1)
-    conv4_2 = modified_attention_block(conv4_2, 256)
 
-    # decoder
-    up1_1 = concatenate([UpSampling3D(size=(2, 2, 2))(conv4_2), conv3_2],axis=-1)
-    conv5_1 = Conv3D(128, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(up1_1)
-    conv5_2 = Conv3D(128, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(conv5_1)
-    conv5_2 = tf.keras.layers.GroupNormalization(groups=-1)(conv5_2)
+def unet3d_best(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM, augment = False, norm = 'all'):
+    return unet3d(img_size, kernel_size_ao, kernel_size_body, nchannels, augment, norm,
+                  bottleneck_filters=320)
 
-    up2_1 = concatenate([UpSampling3D(size=(2, 2, 2))(conv5_2), conv2_2],axis=-1)
-    conv6_1 = Conv3D(64, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(up2_1)
-    conv6_2 = Conv3D(64, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(conv6_1)
 
-    up3_1 = concatenate([UpSampling3D(size=(2, 2, 2))(conv6_2), conv1_2],axis=-1)
-    conv7_1 = Conv3D(32, kernel_size_ao, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(up3_1)
-    conv7_2 = Conv3D(32, kernel_size_ao, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(conv7_1)
-    conv7_2 = tf.keras.layers.GroupNormalization(groups=-1)(conv7_2)
-
-    binConv, curve, mask_vol, end_of_steady_state = vif_outputs(input_img, conv7_2)
-
-    model = tf.keras.models.Model(inputs=inputs, outputs=(binConv, curve, mask_vol, end_of_steady_state))
-
-    compile_vif_model(model)
-
-    return model
-
-    
-def unet3d_best(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM, augment = False):
-    
-    inputs = tf.keras.layers.Input((img_size[0], img_size[1], img_size[2], nchannels))
-    # training-time augmentation; the curve is computed from the augmented volume so it matches the mask
-    input_img = Augment3D(enabled=augment, name='augment')(inputs)
-    
-    # encoder
-    conv1_1 = Conv3D(32, kernel_size_ao, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(input_img)
-    conv1_2 = Conv3D(32, kernel_size_ao, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(conv1_1)
-    conv1_2 = tf.keras.layers.GroupNormalization(groups=-1)(conv1_2)
-    pool1 = MaxPool3D(pool_size=(2, 2, 2))(conv1_2)
-
-    conv2_1 = Conv3D(64, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(pool1)
-    conv2_2 = Conv3D(64, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(conv2_1)
-    pool2 = MaxPool3D(pool_size=(2, 2, 2))(conv2_2)
-
-    conv3_1 = Conv3D(128, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(pool2)
-    conv3_2 = Conv3D(128, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(conv3_1)
-    conv3_2 = tf.keras.layers.GroupNormalization(groups=-1)(conv3_2)
-    pool3 = MaxPool3D(pool_size=(2, 2, 2))(conv3_2)
-
-    # botleneck
-    conv4_1 = Conv3D(320, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(pool3)
-    conv4_2 = Conv3D(320, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(conv4_1)
-
-    # decoder
-    up1_1 = concatenate([UpSampling3D(size=(2, 2, 2))(conv4_2), conv3_2],axis=-1)
-    conv5_1 = Conv3D(128, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(up1_1)
-    conv5_2 = Conv3D(128, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(conv5_1)
-    conv5_2 = tf.keras.layers.GroupNormalization(groups=-1)(conv5_2)
-
-    up2_1 = concatenate([UpSampling3D(size=(2, 2, 2))(conv5_2), conv2_2],axis=-1)
-    conv6_1 = Conv3D(64, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(up2_1)
-    conv6_2 = Conv3D(64, kernel_size_body, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(conv6_1)
-
-    up3_1 = concatenate([UpSampling3D(size=(2, 2, 2))(conv6_2), conv1_2],axis=-1)
-    conv7_1 = Conv3D(32, kernel_size_ao, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(up3_1)
-    conv7_2 = Conv3D(32, kernel_size_ao, activation=keras.layers.LeakyReLU(alpha=0.3), padding='same')(conv7_1)
-    conv7_2 = tf.keras.layers.GroupNormalization(groups=-1)(conv7_2)
-
-    binConv, curve, mask_vol, end_of_steady_state = vif_outputs(input_img, conv7_2)
-
-    model = tf.keras.models.Model(inputs=inputs, outputs=(binConv, curve, mask_vol, end_of_steady_state))
-
-    compile_vif_model(model)
-
-    return model
+def load_vif_model(path, img_size, builder=unet3d_best):
+    """
+    build a model whose layout matches the checkpoint at path and load it: the current layout
+    (norm='all') or, for checkpoints trained before it, norm='legacy'.
+    returns (model, has_end_of_steady_state_head)
+    """
+    try:
+        model = builder(img_size=img_size, norm='all')
+        has_end_ss = load_vif_weights(model, path)
+    except ValueError:
+        print(f'{path} predates GroupNorm in every conv block, loading it with the legacy layout')
+        model = builder(img_size=img_size, norm='legacy')
+        has_end_ss = load_vif_weights(model, path)
+    model.trainable = False
+    return model, has_end_ss

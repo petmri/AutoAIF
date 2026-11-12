@@ -37,7 +37,7 @@ To use the model you can load the weights provided [here](https://github.com/pet
     --save_output_path /path/to/folder/output/ \
     --save_image 1
 
-<p align="justify">The model will predict a vascular function and a 3D mask. It will automatically resample and apply the mask to the target image's original dimension, as well as provide figures on the predicted ROI and resulting VF curve. The pretrained model is exclusively using temporal loss (Huber). While spatial loss was available, we found that using only temporal loss gave the best results.
+<p align="justify">Checkpoints from before GroupNorm was added to every conv block (including the released weights above) are detected and loaded with the older layout automatically. The model will predict a vascular function and a 3D mask. It will automatically resample and apply the mask to the target image's original dimension, as well as provide figures on the predicted ROI and resulting VF curve. The pretrained model is exclusively using temporal loss (Huber). While spatial loss was available, we found that using only temporal loss gave the best results.
 
 ### Training
 In order to train the model, please organize your input dataset by site. For example:
@@ -73,11 +73,12 @@ The TFRecords are read in full every epoch (~35 GB), so if the dataset is on a n
     --save_checkpoint_path /path/to/save/save_weight/ --tfrecord_path /local/disk/TFRecords
 
 Records written by an older version of the code are detected at startup; rebuild them with `--rebuild_tfrecords 1`.
+Every conv in the U-Net is followed by GroupNorm (8 groups) before its LeakyReLU, which keeps activations in range at batch size 1.
 Training uses bfloat16 mixed precision by default (`--mixed_precision 0` for float32). float16 is not used because this network's activations overflow it.
 Runs are not bit-for-bit reproducible by default; `--deterministic 1` makes them reproducible at ~10-30% slower steps.
 Training augments each scan on the GPU with random flips, in-plane axis swaps and intensity scaling (`--augment 0` to turn off); this does nothing at inference.
 Scans are drawn per site in proportion to (site's scan count)^`--site_balance`: the default 0.5 shifts the mix toward small sites without repeating their few patients as often as equal weighting (0) would; 1 keeps the natural mix.
-Each epoch the val loss is also computed per site (`val_loss_<site>` in TensorBoard, the history and `log.txt`). Besides `model_weight_huber1.h5` (best pooled val loss), `model_weight_huber1_worst_site.h5` keeps the epoch whose worst site had the lowest loss. This adds ~10 s per epoch.
+Each epoch the val loss is also computed per site (`val_loss_<site>` in TensorBoard, the history and `log.txt`). Besides `model_weight_huber1.weights.h5` (best pooled val loss), `model_weight_huber1_worst_site.weights.h5` keeps the epoch whose worst site had the lowest loss. This adds ~10 s per epoch. Checkpoints are saved in the native Keras weights format (`.weights.h5`); older `.h5` checkpoints still load.
 
 To see what other options there are, simply run
 ```python

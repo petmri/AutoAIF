@@ -60,9 +60,7 @@ def inference_mode(args, file):
     vol_pre = preprocessing(volume_data)
 
     print('Loading model')
-    model = unet3d_best(img_size = (X_DIM, Y_DIM, Z_DIM, T_DIM))
-    model.trainable = False
-    has_end_ss = load_vif_weights(model, args.model_weight_path)
+    model, has_end_ss = load_vif_model(args.model_weight_path, (X_DIM, Y_DIM, Z_DIM, T_DIM))
 
     print('Prediction')
     y_pred = model.predict(vol_pre)
@@ -470,15 +468,15 @@ def training_model(args, hparams=None):
         print(f"WARNING: {len(val_records)} val records but {len(val_set)} val scans; the records are from a different split, "
               "so per-site val loss is off (rerun with --rebuild_tfrecords 1)")
 
-    model_path = os.path.join(args.save_checkpoint_path,'model_weight_huber1.h5')
+    model_path = os.path.join(args.save_checkpoint_path,'model_weight_huber1.weights.h5')
 
     reduce_lr = tf.keras.callbacks.ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=7, min_lr=1e-15)
     early_stop = tf.keras.callbacks.EarlyStopping(monitor='val_loss', patience=40)
-    save_model = tf.keras.callbacks.ModelCheckpoint(model_path, verbose=1, monitor='val_loss', save_best_only=True)
+    save_model = tf.keras.callbacks.ModelCheckpoint(model_path, verbose=1, monitor='val_loss', save_best_only=True, save_weights_only=True)
     if callbacks_site:
         # second checkpoint: the epoch whose worst site did best
-        worst_site_path = os.path.join(args.save_checkpoint_path,'model_weight_huber1_worst_site.h5')
-        callbacks_site.append(tf.keras.callbacks.ModelCheckpoint(worst_site_path, verbose=1, monitor='val_loss_worst_site', mode='min', save_best_only=True))
+        worst_site_path = os.path.join(args.save_checkpoint_path,'model_weight_huber1_worst_site.weights.h5')
+        callbacks_site.append(tf.keras.callbacks.ModelCheckpoint(worst_site_path, verbose=1, monitor='val_loss_worst_site', mode='min', save_best_only=True, save_weights_only=True))
     if args.mode == "hp_tuning":
         log_dir = "logs/hp_tuning/" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     else:

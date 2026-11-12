@@ -35,18 +35,19 @@ from aif_metric import *
 
 # List of model weight paths
 model_paths = ['/media/network_mriphysics/USC-PPG/AI_training/weights/update/model_weight_huber1.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/tryagain/model_weight_huber1.h5',
-               '/media/network_mriphysics/USC-PPG/AI_training/weights/data_aug/model_weight_huber1.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/data_aug/model_weight_huber1_worst_site.h5']
+               '/media/network_mriphysics/USC-PPG/AI_training/weights/data_aug/model_weight_huber1.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/data_aug/model_weight_huber1_worst_site.h5',
+               '/media/network_mriphysics/USC-PPG/AI_training/weights/groupnorm/model_weight_huber1.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/groupnorm/model_weight_huber1_worst_site.h5']
 
 def model_label(path):
     """
     name a weight file by its run folder; when one folder has several weight files,
-    add the file's suffix (model_weight_huber1.h5 -> best, ..._worst_site.h5 -> worst_site)
+    add the file's suffix (model_weight_huber1[.weights].h5 -> best, ..._worst_site[.weights].h5 -> worst_site)
     """
     run_dir = os.path.dirname(path)
     run = os.path.basename(run_dir)
     if sum(os.path.dirname(p) == run_dir for p in model_paths) == 1:
         return run
-    stem = os.path.splitext(os.path.basename(path))[0]
+    stem = os.path.basename(path).removesuffix('.h5').removesuffix('.weights')
     suffix = stem.replace('model_weight_huber1', '').strip('_') or 'best'
     return f'{run}_{suffix}'
 
@@ -58,10 +59,8 @@ print(model_names)
 models = {}
 def get_model(i):
     if i not in models:
-        model = unet3d_best(img_size = (X_DIM, Y_DIM, Z_DIM, T_DIM))
-        model.trainable = False
-        load_vif_weights(model, model_paths[i])
-        models[i] = model
+        # works for checkpoints from before and after GroupNorm was added to every conv block
+        models[i] = load_vif_model(model_paths[i], (X_DIM, Y_DIM, Z_DIM, T_DIM))[0]
     return models[i]
 
 # Path to image folder
