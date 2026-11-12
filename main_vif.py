@@ -383,6 +383,8 @@ def training_model(args, hparams=None):
         f.write("Val: " + str(len2) + '\n')
         f.write("Test: " + str(len3) + '\n')
         f.write("Batch size: " + str(args.batch_size) + '\n')
+        # all command-line settings, so runs can be told apart later
+        f.write("Args: " + str(vars(args)) + '\n')
     print("Train:", len1)
     print("Val:", len2)
     print("Test:", len3)
@@ -392,16 +394,17 @@ def training_model(args, hparams=None):
                         kernel_size_ao  = eval(hparams[HP_KERNEL_SIZE_FIRST_LAST]),
                         kernel_size_body= eval(hparams[HP_KERNEL_SIZE_BODY]),
                         augment=args.augment == 1,
+                        early_frame_weight=args.early_frame_weight,
                         )
     elif args.model_name == "attn":
         print("Using attention with lr strategy")
-        model = unet3d_attention( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM), augment=args.augment == 1)
+        model = unet3d_attention( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM), augment=args.augment == 1, early_frame_weight=args.early_frame_weight)
     elif args.model_name == "modified_attn":
         print("Using modified attention with lr strategy")
-        model = unet3d_modified_attention( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM), augment=args.augment == 1)
+        model = unet3d_modified_attention( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM), augment=args.augment == 1, early_frame_weight=args.early_frame_weight)
     elif args.model_name == "best":
         print("Using best model")
-        model = unet3d_best( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM), augment=args.augment == 1)
+        model = unet3d_best( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM), augment=args.augment == 1, early_frame_weight=args.early_frame_weight)
     
 #     keras.utils.plot_model(model, "model.png", show_shapes=True)
 
@@ -526,6 +529,7 @@ if __name__== "__main__":
     parser.add_argument("--deterministic", type=int, default=0, help="set to 1 for bit-reproducible runs (slower Conv3D gradients)")
     parser.add_argument("--augment", type=int, default=1, help="random flips, in-plane transposes and intensity scaling during training (0 to turn off)")
     parser.add_argument("--site_balance", type=float, default=0.5, help="draw training scans per site in proportion to (site's scan count)**site_balance: 1 = natural mix, 0 = every site equally, 0.5 = in between")
+    parser.add_argument("--early_frame_weight", type=float, default=3.0, help="weight of the first 10 (resampled) frames relative to the rest in the curve loss; 1 weights all frames equally, which is what runs before this flag got")
     parser.add_argument("--mixed_precision", type=int, default=1, help="train with bfloat16 compute and float32 outputs/loss (training modes only)")
 
     args = parser.parse_args()

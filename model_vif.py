@@ -70,23 +70,56 @@ def quality_ultimate(y_true, y_pred):
     # take weighted average
     return peak_ratio * 0.3 + end_ratio * 0.3 + base_to_mean * 0.3 + peak_time * 0.1
 
+def baseline_frames(curve):
+    """
+    1 for the frames that make up each curve's pre-contrast baseline, else 0, shape (batch, T):
+    frames before the one preceding the peak and below 1.75x the first frame, the same rule as
+    get_baseline_from_curve (which AIFitness is computed with); the first frame always counts
+    """
+    t = tf.range(tf.shape(curve)[-1])[tf.newaxis, :]
+    peak = tf.argmax(curve, axis=-1, output_type=tf.int32)[:, tf.newaxis]
+    frames = tf.logical_and(t < peak - 1, curve < 1.75 * curve[:, :1])
+    return tf.cast(tf.logical_or(frames, t == 0), curve.dtype)
+
+
+def baseline_mean(curve, frames):
+    """mean of each curve over the given baseline frames, shape (batch, 1)"""
+    return tf.reduce_sum(curve * frames, axis=-1, keepdims=True) / tf.reduce_sum(frames, axis=-1, keepdims=True)
+
+
+EARLY_FRAMES = 10
+EARLY_FRAME_WEIGHT = 3.0
+
+
+def make_loss_huber(early_frame_weight=EARLY_FRAME_WEIGHT):
+    """
+    Huber loss (delta 1) between the true and predicted curves, each divided by its pre-contrast
+    baseline; the first EARLY_FRAMES frames (baseline, upslope and usually the peak) count
+    early_frame_weight times as much as the rest. returns one loss per scan
+    """
+    def loss_huber(y_true, y_pred):
+        y_true = tf.cast(y_true, tf.float32)
+        y_pred = tf.cast(y_pred, tf.float32)
+
+        # Normalize data to emphasize intensity curve shape over magnitudes: divide each curve by its
+        # pre-contrast baseline, using the true curve's baseline frames for both so they are compared
+        # over the same frames. averaging those frames is less noisy than the first frame alone
+        frames = baseline_frames(y_true)
+        y_true_f = y_true / (baseline_mean(y_true, frames) + 1e-8)
+        y_pred_f = y_pred / (baseline_mean(y_pred, frames) + 1e-8)
+
+        # per-frame weights; tf.keras.losses.Huber's sample_weight can't do this, it weights whole scans
+        t = tf.range(tf.shape(y_true)[-1])
+        weights = tf.where(t < EARLY_FRAMES, early_frame_weight, 1.0)
+        err = tf.abs(y_true_f - y_pred_f)
+        huber = tf.where(err <= 1.0, 0.5 * tf.square(err), err - 0.5)
+
+        return 200 * tf.reduce_mean(huber * weights, axis=-1)
+    return loss_huber
+
+
 # @keras.saving.register_keras_serializable(package='Custom', name='loss_huber')
-def loss_huber(y_true, y_pred):
-    flatten = tf.keras.layers.Flatten()
-    y_true = tf.cast(y_true, tf.float32)
-    y_pred = tf.cast(y_pred, tf.float32)
-    
-    # Normalize data to emphasize intensity curve shape over magnitudes
-    y_true_f = flatten(y_true / (y_true[:, 0]))
-    y_pred_f = flatten(y_pred / (y_pred[:, 0]))
-    
-    huber = tf.keras.losses.Huber(delta=1.0, reduction='sum_over_batch_size', name='huber_loss')
-    # Weights should be size [batch_size, T_DIM]
-    # weight first 10 points 3:1 to last 22 points
-    weights = np.concatenate((np.ones(10)*3, np.ones(22)))
-    loss = huber(y_true_f, y_pred_f, weights)
-    
-    return 200*loss
+loss_huber = make_loss_huber()
 
 def castTensor(tensor):
 
@@ -173,7 +206,7 @@ class Augment3D(tf.keras.layers.Layer):
     flips along x, y and z, a swap of the two in-plane axes (with the flips that's all 8 in-plane
     orientations) and a global intensity scale. the target curve is the mean intensity inside the
     mask, so the flips and swap leave it unchanged, and the intensity scale cancels in loss_huber,
-    which divides each curve by its first frame. identity at inference (training=False) or when
+    which divides each curve by its pre-contrast baseline. identity at inference (training=False) or when
     enabled=False. no weights, so checkpoints load the same with or without it.
     """
     def __init__(self, enabled=True, scale_range=(0.8, 1.25), **kwargs):
@@ -248,11 +281,11 @@ class SteadyStateFrameError(tf.keras.metrics.Metric):
         self.count.assign(0.0)
 
 
-def compile_vif_model(model):
+def compile_vif_model(model, early_frame_weight=EARLY_FRAME_WEIGHT):
     opt = tf.keras.optimizers.Adam(learning_rate=0.001)
     model.compile(
         optimizer=opt,
-        loss={"cast": None, "vf": loss_huber, "vol": None, "end_of_steady_state": loss_steady_state},
+        loss={"cast": None, "vf": make_loss_huber(early_frame_weight), "vol": None, "end_of_steady_state": loss_steady_state},
         loss_weights={"cast": None, "vf": 1.0, "vol": None, "end_of_steady_state": 0.2},
         metrics={"vf": [quality_ultimate], "end_of_steady_state": [SteadyStateFrameError()]}
     )
@@ -344,7 +377,8 @@ def conv_block(x, filters, kernel_size, norm, legacy_norm=False):
     return x
 
 
-def unet3d(img_size, kernel_size_ao, kernel_size_body, nchannels, augment, norm, bottleneck_filters, bottleneck_block=None):
+def unet3d(img_size, kernel_size_ao, kernel_size_body, nchannels, augment, norm, bottleneck_filters, bottleneck_block=None,
+           early_frame_weight=EARLY_FRAME_WEIGHT):
     """3-level 3D U-Net shared by the unet3d_* models; bottleneck_block(x, filters) optionally follows the bottleneck"""
     if norm not in ('all', 'legacy'):
         raise ValueError(f"norm must be 'all' or 'legacy', not {norm!r}")
@@ -378,24 +412,24 @@ def unet3d(img_size, kernel_size_ao, kernel_size_body, nchannels, augment, norm,
 
     model = tf.keras.models.Model(inputs=inputs, outputs=(binConv, curve, mask_vol, end_of_steady_state))
 
-    compile_vif_model(model)
+    compile_vif_model(model, early_frame_weight)
 
     return model
 
 
-def unet3d_attention(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM, augment = False, norm = 'all'):
+def unet3d_attention(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM, augment = False, norm = 'all', early_frame_weight = EARLY_FRAME_WEIGHT):
     return unet3d(img_size, kernel_size_ao, kernel_size_body, nchannels, augment, norm,
-                  bottleneck_filters=256, bottleneck_block=attention_block)
+                  bottleneck_filters=256, bottleneck_block=attention_block, early_frame_weight=early_frame_weight)
 
 
-def unet3d_modified_attention(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM, augment = False, norm = 'all'):
+def unet3d_modified_attention(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM, augment = False, norm = 'all', early_frame_weight = EARLY_FRAME_WEIGHT):
     return unet3d(img_size, kernel_size_ao, kernel_size_body, nchannels, augment, norm,
-                  bottleneck_filters=256, bottleneck_block=modified_attention_block)
+                  bottleneck_filters=256, bottleneck_block=modified_attention_block, early_frame_weight=early_frame_weight)
 
 
-def unet3d_best(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM, augment = False, norm = 'all'):
+def unet3d_best(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM, augment = False, norm = 'all', early_frame_weight = EARLY_FRAME_WEIGHT):
     return unet3d(img_size, kernel_size_ao, kernel_size_body, nchannels, augment, norm,
-                  bottleneck_filters=320)
+                  bottleneck_filters=320, early_frame_weight=early_frame_weight)
 
 
 def load_vif_model(path, img_size, builder=unet3d_best):

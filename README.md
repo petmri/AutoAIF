@@ -73,7 +73,8 @@ The TFRecords are read in full every epoch (~35 GB), so if the dataset is on a n
     --save_checkpoint_path /path/to/save/save_weight/ --tfrecord_path /local/disk/TFRecords
 
 Records written by an older version of the code are detected at startup; rebuild them with `--rebuild_tfrecords 1`.
-Every conv in the U-Net is followed by GroupNorm (8 groups) before its LeakyReLU, which keeps activations in range at batch size 1.
+Every conv in the U-Net is followed by GroupNorm (8 groups) before its LeakyReLU, which keeps activations in range at batch size 1. This also makes the model insensitive to each scan's overall intensity scale.
+The curve loss is a Huber loss on the true and predicted curves, each divided by its pre-contrast baseline (the mean of the frames before the contrast arrives, found the same way AIFitness finds it). The first 10 resampled frames count `--early_frame_weight` (default 3) times as much as the rest. Runs before this flag was added effectively used 1, as Keras applied the weights per scan instead of per frame.
 Training uses bfloat16 mixed precision by default (`--mixed_precision 0` for float32). float16 is not used because this network's activations overflow it.
 Runs are not bit-for-bit reproducible by default; `--deterministic 1` makes them reproducible at ~10-30% slower steps.
 Training augments each scan on the GPU with random flips, in-plane axis swaps and intensity scaling (`--augment 0` to turn off); this does nothing at inference.
