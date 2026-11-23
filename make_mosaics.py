@@ -22,6 +22,7 @@ os.environ['TF_CUDNN_DETERMINISTIC'] = '1'
 # CODE ABOVE IS FOR REPRODUCIBILITY
 
 import sys
+import argparse
 import numpy as np
 import matplotlib.pyplot as plt
 # import tensorrt
@@ -36,7 +37,9 @@ from aif_metric import *
 # List of model weight paths
 model_paths = ['/media/network_mriphysics/USC-PPG/AI_training/weights/update/model_weight_huber1.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/tryagain/model_weight_huber1.h5',
                '/media/network_mriphysics/USC-PPG/AI_training/weights/data_aug/model_weight_huber1.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/data_aug/model_weight_huber1_worst_site.h5',
-               '/media/network_mriphysics/USC-PPG/AI_training/weights/groupnorm/model_weight_huber1.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/groupnorm/model_weight_huber1_worst_site.h5']
+               '/media/network_mriphysics/USC-PPG/AI_training/weights/groupnorm/model_weight_huber1.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/groupnorm/model_weight_huber1_worst_site.h5',
+               '/media/network_mriphysics/USC-PPG/AI_training/weights/baseline_weight_fix/model_weight_huber1.weights.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/baseline_weight_fix/model_weight_huber1_worst_site.weights.h5',
+               '/media/network_mriphysics/USC-PPG/AI_training/weights/cosine_lr/model_weight_huber1.weights.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/cosine_lr/model_weight_huber1_worst_site.weights.h5']
 
 def model_label(path):
     """
@@ -55,6 +58,29 @@ model_names = [model_label(path) for path in model_paths]
 assert len(set(model_names)) == len(model_names), f'model names are not unique: {model_names}'
 print(model_names)
 
+# ensembles: average the members' (full-size, 0-1) mask maps, then pick the ROI as for a single model
+ensembles = {
+    'ensemble_best3': ['groupnorm_best', 'baseline_weight_fix_best', 'cosine_lr_best'],
+    'ensemble_all6': ['groupnorm_best', 'groupnorm_worst_site', 'baseline_weight_fix_best',
+                      'baseline_weight_fix_worst_site', 'cosine_lr_best', 'cosine_lr_worst_site'],
+}
+for ensemble, members in ensembles.items():
+    missing = [m for m in members if m not in model_names]
+    assert not missing, f'{ensemble} members not in model_paths: {missing}'
+
+# how each mask map becomes an ROI (see ROI_METHODS in utils_vif.py); with more than one method,
+# every model/ensemble is scored with each and its name gets the method appended (e.g. cosine_lr_best_square_fitness)
+parser = argparse.ArgumentParser(description="score models (and ensembles) on the test images and make curve/mask mosaics")
+parser.add_argument("--roi_method", "--roi_methods", dest="roi_methods", nargs="+", choices=ROI_METHODS, default=['square_fitness'],
+                    help="one or more ways to pick the AIF ROI from each mask map, e.g. --roi_method top20 square_fitness")
+# unknown flags are an error rather than silently ignored
+roi_methods = parser.parse_args().roi_methods
+print('ROI methods:', roi_methods)
+# everything that gets a curve, a mask and a quality, in plotting order: (output name, mask map name, roi method)
+outputs = [(name if len(roi_methods) == 1 else f'{name}_{method}', name, method)
+           for method in roi_methods for name in model_names + list(ensembles)]
+output_names = [output for output, _, _ in outputs]
+
 # build and load each model once instead of once per image
 models = {}
 def get_model(i):
@@ -65,7 +91,7 @@ def get_model(i):
 
 # Path to image folder
 image_folder = '/media/network_mriphysics/USC-PPG/AI_training/loos_model/test/images'
-output_folder = '/media/network_mriphysics/USC-PPG/AI_training/results/end_ss'
+output_folder = '/media/network_mriphysics/USC-PPG/AI_training/results/end_ss_2'
 
 def process_image(image_path):
     # Load image
@@ -76,34 +102,26 @@ def process_image(image_path):
     vfs = []
     masks = []
     peak_index = []
+    mask_maps = {}
     for i, model_weight in enumerate(model_paths):
         print(i, model_names[i], model_weight)
         model = get_model(i)
 
         y_pred_mask, y_pred_vf = model.predict(vol_pre)[:2]
         y_pred_mask = y_pred_mask.astype(float)
+        mask_maps[model_names[i]] = resize_mask(y_pred_mask, volume_data)
+    for ensemble, members in ensembles.items():
+        mask_maps[ensemble] = np.mean([mask_maps[m] for m in members], axis=0)
 
-        mask = resize_mask(y_pred_mask, volume_data)
-        # mask_thresholded = mask > 0.95
-        # take top 20 voxels
-        mask_thresholded = np.zeros_like(mask)
-        top20 = np.argsort(mask, axis=None)[-20:]
-        top20 = np.unravel_index(top20, mask.shape)
-        mask_thresholded[top20] = 1
-
-        mask = mask.squeeze()
-        volume_data_thresholded = volume_data * mask_thresholded
-        mask_thresholded = mask_thresholded.squeeze()
+    for name, map_name, method in outputs:
+        mask_thresholded = select_roi(mask_maps[map_name].squeeze(), volume_data, method).astype(float)
         mask_img = nib.Nifti1Image(mask_thresholded.astype(float), volume_img.affine)
         if not os.path.exists(output_folder):
             os.makedirs(output_folder)
-        nib.save(mask_img, os.path.join(output_folder, image_path.split('/')[-1].split('.')[0] + '_' + model_names[i] + '_mask.nii'))
+        nib.save(mask_img, os.path.join(output_folder, image_path.split('/')[-1].split('.')[0] + '_' + name + '_mask.nii'))
 
         # get new curve from masked volume
-        vf = np.zeros((1, T_DIM))
-        num = np.sum(volume_data_thresholded, axis=(1, 2, 3))
-        den = np.sum(mask_thresholded, axis=(0, 1, 2))
-        vf = num / (den + 1e-8)
+        vf = volume_data[mask_thresholded > 0].mean(0)[np.newaxis]
         # vf = y_pred_vf
         vfs.append(vf)
         masks.append(mask_thresholded)
@@ -113,7 +131,7 @@ def process_image(image_path):
     # plot prediction
     x = np.arange(len(vfs[0][0]))
     plt.figure(figsize=(15,7), dpi=200)
-    colors = ['r', 'g', 'c', 'm', 'y', 'k', 'tab:orange', 'tab:gray', 'tab:brown', 'tab:pink']
+    colors = ['r', 'g', 'c', 'm', 'y', 'k', 'tab:orange', 'tab:gray', 'tab:brown', 'tab:pink', 'tab:olive', 'tab:purple', 'lime', 'navy']
     quals = {}
     # for model in model_names:
     #     quals[model] = []
@@ -129,7 +147,7 @@ def process_image(image_path):
         # get avg baseline (points before peak and change <75% of first point)
         baseline = get_baseline_from_curve(vf[0])
         qual = tf.get_static_value(quality_ultimate_new(vf[0] / baseline))
-        quals[model_names[i]] = qual
+        quals[output_names[i]] = qual
         # plt.text(10, 1+0.25*(i+1), 'ult: ' + str(round(qual, 2)), fontsize=10, color=colors[i])
         # plt.text(15, 1+0.25*(i+1), 'ptm: ' + str(round(tf.get_static_value(quality_peak_new(vf[0] / baseline)), 2)), fontsize=10, color=colors[i])
         # plt.text(20, 1+0.25*(i+1), 'tail: ' + str(round(tf.get_static_value(quality_tail_new(vf[0] / baseline)), 2)), fontsize=10, color=colors[i])
@@ -141,7 +159,9 @@ def process_image(image_path):
         # plt.text(50, 1+0.25*(i+1), 'last 20%: ' + str(round(np.mean((vf[0] / baseline)[:-20]), 2)), fontsize=10, color=colors[i])
         # plt.text(50, 0.5*(i+1), str(tf.get_static_value(quality_peak())), fontsize=10, color=colors[i])
         # plt.text(50, 0.5*(i+1), str(tf.get_static_value(quality_tail(vf[0] / baseline, vf[0] / baseline))), fontsize=10, color=colors[i])
-        plt.plot(x, vf[0] / baseline, label=model_names[i], lw=2, color=colors[i])
+        # ensembles dashed so they stand out from the single models
+        plt.plot(x, vf[0] / baseline, label=output_names[i], lw=2, color=colors[i % len(colors)],
+                 ls='--' if output_names[i] in ensembles else '-')
     
     # remove everything after test
     mask_dir = '/'.join(image_path.split('/')[:-2])
@@ -209,7 +229,7 @@ def process_image(image_path):
         aif_mask = np.rot90(aif_mask, k=1, axes=(0,1))
         # Binarize the mask
         aif_mask = (aif_mask > 0).astype(np.uint8)
-    mask_names = list(model_names)
+    mask_names = list(output_names)
     if os.path.isfile(mask_dir + '/' + mask_file + '.nii.gz'):
         # add to first index of masks and mask_names
         masks.insert(0, aif_mask)
@@ -325,24 +345,49 @@ if len(manuals) > 0:
 def summarize(model):
     q = np.array([x['quality'] for x in quals_to_process[model]])
     q1, median, q3 = np.percentile(q, [25, 50, 75])
-    return {'Model': model,
-            'Mean': round(np.mean(q), 2),
-            'Standard Deviation': round(np.std(q), 2),
-            'Median': round(median, 2),
-            'Q1': round(q1, 2),
-            'Q3': round(q3, 2),
-            'IQR': round(q3 - q1, 2),
-            'NaNs': qual_nans[model],
-            '5th Percentile': round(np.percentile(q, 5), 2)}
+    summary = {'Model': model,
+               'Mean': round(np.mean(q), 2),
+               'Standard Deviation': round(np.std(q), 2),
+               'Median': round(median, 2),
+               'Q1': round(q1, 2),
+               'Q3': round(q3, 2),
+               'IQR': round(q3 - q1, 2),
+               'NaNs': qual_nans[model],
+               '5th Percentile': round(np.percentile(q, 5), 2)}
+    # the same scan's quality as % of its manual mask's; takes out how much the scans themselves differ
+    manual_q = {x['filename']: x['quality'] for x in quals_to_process.get('Manual', [])}
+    pct = np.array([100 * x['quality'] / manual_q[x['filename']] for x in quals_to_process[model]
+                    if x['filename'] in manual_q]) if model != 'Manual' else np.array([])
+    if len(pct):
+        p5, p25, p50, p75 = np.percentile(pct, [5, 25, 50, 75])
+        summary.update({'% of Manual Mean': round(np.mean(pct), 2), '% of Manual SD': round(np.std(pct), 2),
+                        '% of Manual Median': round(p50, 2), '% of Manual Q1': round(p25, 2), '% of Manual Q3': round(p75, 2),
+                        '% of Manual IQR': round(p75 - p25, 2), '% of Manual 5th Percentile': round(p5, 2), '% of Manual n': len(pct)})
+    else:
+        summary.update({k: '' for k in ['% of Manual Mean', '% of Manual SD', '% of Manual Median', '% of Manual Q1',
+                                         '% of Manual Q3', '% of Manual IQR', '% of Manual 5th Percentile', '% of Manual n']})
+    return summary
 
 summaries = [summarize(model) for model in quals_to_process.keys()]
+def summary_table(title, columns, rows):
+    """tab-separated table; the model column is padded so the tab stops line up"""
+    width = max(len('Model'), *(len(r['Model']) for r in rows))
+    lines = [title, 'Model'.ljust(width) + '\t' + '\t'.join(header for header, _ in columns)]
+    lines += [r['Model'].ljust(width) + '\t' + '\t'.join(str(r[key]) for _, key in columns) for r in rows]
+    return '\n'.join(lines)
+
+tables = [summary_table('AIFitness', [('Mean', 'Mean'), ('SD', 'Standard Deviation'), ('Median', 'Median'), ('Q1', 'Q1'),
+                                      ('Q3', 'Q3'), ('IQR', 'IQR'), ('5th%', '5th Percentile'), ('NaNs', 'NaNs')], summaries)]
+with_manual = [r for r in summaries if r['% of Manual n'] != '']
+if with_manual:
+    tables.append(summary_table(f"AIFitness as % of the same scan's Manual (n={with_manual[0]['% of Manual n']})",
+                                [('Mean', '% of Manual Mean'), ('SD', '% of Manual SD'), ('Median', '% of Manual Median'),
+                                 ('Q1', '% of Manual Q1'), ('Q3', '% of Manual Q3'), ('IQR', '% of Manual IQR'),
+                                 ('5th%', '% of Manual 5th Percentile')], with_manual))
+text = '\n\n'.join(tables)
+print(text)
 with open(os.path.join(output_folder, 'model_qualities.txt'), 'w') as f:
-    for r in summaries:
-        line = (f"{r['Model']} Mean: {r['Mean']} sd: {r['Standard Deviation']} "
-                f"Median: {r['Median']} IQR: {r['IQR']} [{r['Q1']}, {r['Q3']}] "
-                f"nans: {r['NaNs']} 5th%: {r['5th Percentile']}")
-        print(line)
-        f.write(line + '\n')
+    f.write(text + '\n')
 
 # Save the summary per model to a CSV file
 csv_path = os.path.join(output_folder, 'model_qualities.csv')
@@ -367,6 +412,16 @@ with open(csv_path, 'w', newline='') as csvfile:
                 'Quality': quality['quality']
             })
 print("Individual qualities saved to CSV:", csv_path)
+
+# Image viewers (e.g. Ubuntu's) refuse very large PNGs; the full-size curve mosaic was ~160 Mpx
+MAX_MOSAIC_PIXELS = 60_000_000
+
+def save_mosaic(mosaic, path, max_pixels=MAX_MOSAIC_PIXELS):
+    """save a mosaic, scaled down to at most max_pixels"""
+    scale = (max_pixels / (mosaic.width * mosaic.height)) ** 0.5
+    if scale < 1:
+        mosaic = mosaic.resize((int(mosaic.width * scale), int(mosaic.height * scale)), Image.LANCZOS)
+    mosaic.save(path)
 
 # Path to the folder containing the individual result images
 results_folder = output_folder
@@ -403,7 +458,7 @@ for i, result_image in enumerate(result_images):
     curve_mosaic.paste(result_image, (x_offset, y_offset))
 
 # Save the final mosaic image
-curve_mosaic.save(curve_mosaic_path)
+save_mosaic(curve_mosaic, curve_mosaic_path)
 
 print("Curve mosaic image created:", curve_mosaic_path)
 
@@ -414,11 +469,11 @@ for subject in subjects:
 
     # Get a list of all result image file paths
     # Manual first (if there is one), then the models in model_paths order
-    result_paths = [os.path.join(results_folder, f'{subject}_{name}_mask.png') for name in ['Manual'] + model_names]
+    result_paths = [os.path.join(results_folder, f'{subject}_{name}_mask.png') for name in ['Manual'] + output_names]
     result_paths = [path for path in result_paths if os.path.isfile(path)]
 
     # Determine the number of images per row in the mosaic
-    images_per_row = len(model_names)+1  # You can adjust this based on your preference
+    images_per_row = len(output_names)+1  # You can adjust this based on your preference
     # Open all result images and calculate dimensions for the final mosaic
     result_images = [Image.open(image_path) for image_path in result_paths]
     image_width, image_height = result_images[0].size
@@ -468,5 +523,5 @@ for i, result_image in enumerate(result_images):
     mosaic.paste(result_image, (x_offset, y_offset))
 
 # Save the final mosaic image
-mosaic.save(mosaic_path)
+save_mosaic(mosaic, mosaic_path)
 print("Mask giga mosaic image created:", mosaic_path)

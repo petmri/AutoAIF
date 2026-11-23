@@ -349,6 +349,54 @@ def get_eval_dataset(files, batch_size: int = 1) -> tf.data.Dataset:
     options.experimental_optimization.inject_prefetch = False
     return dataset.with_options(options)
 
+# ways to turn the model's mask map into a binary AIF ROI (--roi_method):
+#   top20:          the 20 highest-scoring voxels anywhere (the original method; often spread over 2+ slices)
+#   square:         the in-plane 3x3 square (one slice, like the manual ROIs) with the highest mean score
+#   square_fitness: of the n_candidates best-scoring, well-separated squares, the one whose curve has the
+#                   highest AIFitness. needs no manual label, but picks by the same metric used to evaluate
+ROI_METHODS = ('top20', 'square', 'square_fitness')
+
+def roi_fitness(curve):
+    """AIFitness of a curve (-inf when it can't be computed, e.g. no baseline frames)"""
+    from aif_metric import quality_ultimate_new
+    with np.errstate(all='ignore'):
+        q = float(np.asarray(quality_ultimate_new(curve / get_baseline_from_curve(curve))))
+    return q if np.isfinite(q) else -np.inf
+
+def square_candidates(prob, n, min_dist=6):
+    """centers (x, y, z) of the n in-plane 3x3 squares with the highest mean prob, at least min_dist voxels apart in-plane when on the same slice"""
+    score = scipy.ndimage.uniform_filter(prob, size=(3, 3, 1), mode='constant')
+    centers = []
+    for i in np.argsort(score, axis=None)[::-1]:
+        c = np.array(np.unravel_index(i, prob.shape))
+        if all(c[2] != o[2] or np.abs(c - o)[:2].max() >= min_dist for o in centers):
+            centers.append(c)
+            if len(centers) == n:
+                break
+    return centers
+
+def square_roi(shape, center):
+    x, y, z = center
+    roi = np.zeros(shape, bool)
+    roi[max(x - 1, 0):x + 2, max(y - 1, 0):y + 2, z] = True
+    return roi
+
+def select_roi(prob, volume, method='top20', n_candidates=5):
+    """
+    binary AIF ROI (bool, prob's shape) from the model's mask map, both at the input's own size:
+    prob is x*y*z, volume is x*y*z*t (only used by square_fitness)
+    """
+    if method == 'top20':
+        roi = np.zeros(prob.shape, bool)
+        roi[np.unravel_index(np.argsort(prob, axis=None)[-20:], prob.shape)] = True
+        return roi
+    if method == 'square':
+        return square_roi(prob.shape, square_candidates(prob, 1)[0])
+    if method == 'square_fitness':
+        rois = [square_roi(prob.shape, c) for c in square_candidates(prob, n_candidates)]
+        return rois[int(np.argmax([roi_fitness(volume[roi].mean(0)) for roi in rois]))]
+    raise ValueError(f"roi method must be one of {ROI_METHODS}, not {method}")
+
 def get_baseline_from_curve(curve):
     peak_index = np.argmax(curve)
     return np.mean(curve[:peak_index-1][np.where(curve[:peak_index-1] < curve[0] * 1.75)])

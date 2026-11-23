@@ -37,6 +37,13 @@ To use the model you can load the weights provided [here](https://github.com/pet
     --save_output_path /path/to/folder/output/ \
     --save_image 1
 
+`<file>_float_mask.nii` is the model's mask map and `<file>_mask.nii` the AIF ROI picked from it with `--roi_method`:
+ - `top20`: the 20 highest voxels anywhere in the volume, often spread over 2+ slices.
+ - `square`: the 3x3 in-plane square (one slice, like our manual ROIs) with the highest mean value.
+ - `square_fitness` (default): of the 5 best, well-separated squares, the one whose curve has the highest AIFitness. On our 38 test scans this raised the mean AIFitness from 97 (`top20`) to 108, against 111 for the manual ROIs, and was better on every scan. It needs no manual label, but it picks by the same metric used to evaluate, so check the ROIs visually.
+
+`make_mosaics.py` takes the same methods with `--roi_method` (default `square_fitness`); given more than one, e.g. `--roi_method top20 square_fitness`, each model is scored with each method.
+
 <p align="justify">Checkpoints from before GroupNorm was added to every conv block (including the released weights above) are detected and loaded with the older layout automatically. The model will predict a vascular function and a 3D mask. It will automatically resample and apply the mask to the target image's original dimension, as well as provide figures on the predicted ROI and resulting VF curve. The pretrained model is exclusively using temporal loss (Huber). While spatial loss was available, we found that using only temporal loss gave the best results.
 
 ### Training
@@ -75,6 +82,8 @@ The TFRecords are read in full every epoch (~35 GB), so if the dataset is on a n
 Records written by an older version of the code are detected at startup; rebuild them with `--rebuild_tfrecords 1`.
 Every conv in the U-Net is followed by GroupNorm (8 groups) before its LeakyReLU, which keeps activations in range at batch size 1. This also makes the model insensitive to each scan's overall intensity scale.
 The curve loss is a Huber loss on the true and predicted curves, each divided by its pre-contrast baseline (the mean of the frames before the contrast arrives, found the same way AIFitness finds it). The first 10 resampled frames count `--early_frame_weight` (default 3) times as much as the rest. Runs before this flag was added effectively used 1, as Keras applied the weights per scan instead of per frame.
+The learning rate follows a cosine from 1e-3 down to 1e-6 over `--epochs`, with no early stopping, so set `--epochs` to the run length you want (about 100 is enough here). `--lr_schedule plateau` restores the old behaviour: halve the rate when val loss hasn't improved for `--lr_patience` (default 7) epochs and stop after 40. In the last two runs with patience 7, the rate was 8-16x smaller by epoch 50 and 256x smaller at the end, while val AIFitness had stopped improving by about epoch 30.
+`model_weight_huber1_swa.weights.h5` is the average of the weights from the last `--swa_epochs` (default 20) epochs (stochastic weight averaging); it is rewritten after each of those epochs and its val loss is written to `log.txt` at the end. Averaging smooths out how much single checkpoints differ on individual scans. With `--lr_schedule plateau` an early stop can end training before averaging starts.
 Training uses bfloat16 mixed precision by default (`--mixed_precision 0` for float32). float16 is not used because this network's activations overflow it.
 Runs are not bit-for-bit reproducible by default; `--deterministic 1` makes them reproducible at ~10-30% slower steps.
 Training augments each scan on the GPU with random flips, in-plane axis swaps and intensity scaling (`--augment 0` to turn off); this does nothing at inference.

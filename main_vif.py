@@ -100,24 +100,9 @@ def inference_mode(args, file):
     if has_end_ss:
         with open(os.path.join(args.save_output_path, file + '_steady_state.json'), 'w', encoding='utf-8') as f:
             json.dump({'SteadyStateEndTimeIndex': end_ss_idx, 'NumTimePoints': n_frames}, f, indent=2)
-    top20 = np.argsort(mask, axis=None)[-20:]
-    if top20.all() > 0.9:
-        # save top 20 voxels as aif
-        mask_top20 = np.zeros_like(mask)
-        top20_indices = np.unravel_index(top20, mask.shape)
-        mask_top20[top20_indices] = 1
-        mask_top20 = mask_top20.astype(float)
-        mask_top20_img = nib.Nifti1Image(mask_top20, volume_img.affine)
-        nib.save(mask_top20_img, args.save_output_path+ '/' + file + '_mask.nii')
-    else:
-        # save top 5 voxels as aif
-        mask_top5 = np.zeros_like(mask)
-        top5 = np.argsort(mask, axis=None)[-5:]
-        top5 = np.unravel_index(top5, mask.shape)
-        mask_top5[top5] = 1
-        mask_top5 = mask_top5.astype(float)
-        mask_top5_img = nib.Nifti1Image(mask_top5, volume_img.affine)
-        nib.save(mask_top5_img, args.save_output_path+ '/' + file + '_mask.nii')
+    roi = select_roi(mask, volume_data, args.roi_method)
+    print(f'AIF ROI ({args.roi_method}): {int(roi.sum())} voxels')
+    nib.save(nib.Nifti1Image(roi.astype(float), volume_img.affine), args.save_output_path + '/' + file + '_mask.nii')
 
     # remove rest of last file from input_path
     if args.input_path.endswith(".nii"):
@@ -273,6 +258,62 @@ class SiteValLoss(tf.keras.callbacks.Callback):
                 f.write(f"New lowest worst-site loss: {self.lowest_worst} ({worst_site})\n")
             
             
+class WeightAverage(tf.keras.callbacks.Callback):
+    """
+    stochastic weight averaging: keeps the mean of the weights at the end of each of the last
+    n_epochs epochs and saves it to path after every averaged epoch. the model has no BatchNorm
+    (GroupNorm has no running statistics), so the averaged weights need no recalibration.
+    at the end of training the averaged weights are also evaluated on val_data (must be finite) and logged.
+    """
+    def __init__(self, path, n_epochs, total_epochs, val_data, log_file):
+        super().__init__()
+        self.path = path
+        self.start = max(total_epochs - n_epochs, 0)  # 0-based first averaged epoch
+        self.val_data = val_data
+        self.log_file = log_file
+        self.average = None
+        self.count = 0
+
+    def on_epoch_end(self, epoch, logs=None):
+        if epoch < self.start:
+            return
+        weights = self.model.get_weights()
+        if self.average is None:
+            self.average = [w.astype(np.float64) for w in weights]
+        else:
+            for a, w in zip(self.average, weights):
+                a += (w - a) / (self.count + 1)
+        self.count += 1
+        self._with_average(lambda: self.model.save_weights(self.path), weights)
+        print(f"\nSaved the average of the last {self.count} epochs' weights to {self.path}")
+
+    def on_train_end(self, logs=None):
+        if self.average is None:
+            print("Training ended before weight averaging started; no averaged checkpoint")
+            return
+        result = self._with_average(lambda: self.model.evaluate(self.val_data, verbose=0, return_dict=True), self.model.get_weights())
+        line = f"Averaged weights ({self.count} epochs) val: " + ", ".join(f"{k}: {float(v):.4f}" for k, v in result.items())
+        print(line)
+        with open(self.log_file, 'a') as f:
+            f.write(line + '\n')
+
+    def _with_average(self, fn, current):
+        # swap the averaged weights in, run fn, then put the training weights back
+        self.model.set_weights([a.astype(w.dtype) for a, w in zip(self.average, current)])
+        try:
+            return fn()
+        finally:
+            self.model.set_weights(current)
+
+
+COSINE_MIN_LR = 1e-6
+
+def cosine_lr(epoch, epochs, initial_lr, min_lr=COSINE_MIN_LR):
+    """learning rate for a 0-based epoch: initial_lr at epoch 0, falling along a half cosine to min_lr at the last epoch"""
+    progress = min(epoch / max(epochs - 1, 1), 1.0)
+    return min_lr + 0.5 * (initial_lr - min_lr) * (1 + np.cos(np.pi * progress))
+
+
 def get_subject_data(site_path):
     images_path = os.path.join(site_path, 'images')
     masks_path = os.path.join(site_path, 'masks')
@@ -473,13 +514,26 @@ def training_model(args, hparams=None):
 
     model_path = os.path.join(args.save_checkpoint_path,'model_weight_huber1.weights.h5')
 
-    reduce_lr = tf.keras.callbacks.ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=7, min_lr=1e-15)
-    early_stop = tf.keras.callbacks.EarlyStopping(monitor='val_loss', patience=40)
+    if args.lr_schedule == 'cosine':
+        # one cosine from the initial LR down to COSINE_MIN_LR over --epochs; no early stop, so the low-LR end is reached
+        initial_lr = float(model.optimizer.learning_rate.numpy())
+        lr_callbacks = [tf.keras.callbacks.LearningRateScheduler(
+            lambda epoch: cosine_lr(epoch, args.epochs, initial_lr, COSINE_MIN_LR))]
+    elif args.lr_schedule == 'plateau':
+        lr_callbacks = [tf.keras.callbacks.ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=args.lr_patience, min_lr=1e-15),
+                        tf.keras.callbacks.EarlyStopping(monitor='val_loss', patience=40)]
+    else:
+        raise ValueError(f"--lr_schedule must be cosine or plateau, not {args.lr_schedule}")
     save_model = tf.keras.callbacks.ModelCheckpoint(model_path, verbose=1, monitor='val_loss', save_best_only=True, save_weights_only=True)
     if callbacks_site:
         # second checkpoint: the epoch whose worst site did best
         worst_site_path = os.path.join(args.save_checkpoint_path,'model_weight_huber1_worst_site.weights.h5')
         callbacks_site.append(tf.keras.callbacks.ModelCheckpoint(worst_site_path, verbose=1, monitor='val_loss_worst_site', mode='min', save_best_only=True, save_weights_only=True))
+    swa_callbacks = []
+    if args.swa_epochs > 0:
+        swa_path = os.path.join(args.save_checkpoint_path, 'model_weight_huber1_swa.weights.h5')
+        # one finite pass over val (val_data repeats forever, so evaluate on it would never return)
+        swa_callbacks = [WeightAverage(swa_path, args.swa_epochs, args.epochs, get_eval_dataset(sorted(val_records), batch_size), log_file)]
     if args.mode == "hp_tuning":
         log_dir = "logs/hp_tuning/" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     else:
@@ -487,9 +541,9 @@ def training_model(args, hparams=None):
     tensorboard_callback = tf.keras.callbacks.TensorBoard(log_dir=log_dir, histogram_freq=1, profile_batch="70, 80")
 
     if args.mode == "hp_tuning":
-        callbackscallbac  = callbacks_site + [save_model, reduce_lr, early_stop, tensorboard_callback, hp.KerasCallback(log_dir, hparams), logcallback(log_file)]
+        callbackscallbac  = callbacks_site + [save_model] + lr_callbacks + swa_callbacks + [tensorboard_callback, hp.KerasCallback(log_dir, hparams), logcallback(log_file)]
     else:
-        callbackscallbac  = callbacks_site + [save_model, reduce_lr, early_stop, timecallback(), tensorboard_callback, logcallback(log_file)]
+        callbackscallbac  = callbacks_site + [save_model] + lr_callbacks + swa_callbacks + [timecallback(), tensorboard_callback, logcallback(log_file)]
 
     print('Training')
     history = model.fit(
@@ -530,6 +584,10 @@ if __name__== "__main__":
     parser.add_argument("--augment", type=int, default=1, help="random flips, in-plane transposes and intensity scaling during training (0 to turn off)")
     parser.add_argument("--site_balance", type=float, default=0.5, help="draw training scans per site in proportion to (site's scan count)**site_balance: 1 = natural mix, 0 = every site equally, 0.5 = in between")
     parser.add_argument("--early_frame_weight", type=float, default=3.0, help="weight of the first 10 (resampled) frames relative to the rest in the curve loss; 1 weights all frames equally, which is what runs before this flag got")
+    parser.add_argument("--lr_schedule", type=str, default="cosine", help="cosine: decay the learning rate from 1e-3 to 1e-6 over --epochs (no early stop); plateau: halve it when val loss stalls for --lr_patience epochs, early stop after 40 (what runs before this flag got)")
+    parser.add_argument("--lr_patience", type=int, default=7, help="epochs without val loss improvement before halving the learning rate (--lr_schedule plateau only)")
+    parser.add_argument("--roi_method", type=str, default="square_fitness", choices=ROI_METHODS, help="inference: how the AIF ROI (<file>_mask.nii) is picked from the mask map. top20: 20 highest voxels anywhere; square: best 3x3 square in one slice, like the manual ROIs; square_fitness: of the 5 best squares, the one whose curve has the highest AIFitness")
+    parser.add_argument("--swa_epochs", type=int, default=20, help="also save model_weight_huber1_swa.weights.h5, the average of the weights from the last N of --epochs epochs (0 to turn off)")
     parser.add_argument("--mixed_precision", type=int, default=1, help="train with bfloat16 compute and float32 outputs/loss (training modes only)")
 
     args = parser.parse_args()
