@@ -525,6 +525,13 @@ corrections. It has no feedback loop and is useful whatever happens to the rest.
 
 Gates 1–3 are measurement, not method development, and each can end the project cheaply.
 
+**Evaluation tool (spun off, 2026-11-30).** Whether any AIF variant improves things is measured
+by the **soft test-retest** study in ROCKETSHIP (branch `testretest-3rater`,
+`project-management/projects/soft-test-retest/soft_test_retest.md`). It fits every AIF arm to
+the same USC-PPG repeat scans and compares arms by the paired $\text{wSD}^2$ difference, with
+ICC and age-correlation guards against flattening. Gate 5 uses it, and so does any earlier
+comparison of AIF candidates (§6.3). Its outputs are in `derivatives/rocketship-softretest/`.
+
 **Backlog (for a general-purpose tool, not needed for subtle-leakage $K^{\text{trans}}$):**
 the voxel-level mixture EM (v1 §7–§8, with the review's §4.5 fixes), arterial vs venous
 discrimination, first-pass recovery for flow, the forward model for undersampled sites (review

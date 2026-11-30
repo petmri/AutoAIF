@@ -25,6 +25,7 @@ the network drive (§6), not in this repo. Results go in eLabFTW (team VELA).
 | FreeSurfer / FastSurfer | `derivatives/freesurfer*`, `derivatives/fastsurfer` | `wmparc` is already resampled into DCE space in the standard derivative |
 | Earlier AIF population work | `derivatives/average_aif_curve.csv`; `code/all_aifs.nii.gz` (`code/compile_AIFs.sh`) | A 64-point mean AIF in signal-ratio units; a sum of top-voxel masks on one grid, not registered. Provenance not documented |
 | **Our outputs** | `derivatives/autoaif-population/` | Created 2026-11-24. See §6 |
+| Soft test-retest (ROCKETSHIP) | `derivatives/rocketship-softretest/` | Arm inputs, fits, pairs and reports of the repeat-scan evaluation. Plan: ROCKETSHIP `project-management/projects/soft-test-retest/` |
 
 ## 2. Cohort
 
