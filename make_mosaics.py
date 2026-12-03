@@ -35,11 +35,12 @@ from utils_vif import *
 from aif_metric import *
 
 # List of model weight paths
-model_paths = ['/media/network_mriphysics/USC-PPG/AI_training/weights/update/model_weight_huber1.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/tryagain/model_weight_huber1.h5',
-               '/media/network_mriphysics/USC-PPG/AI_training/weights/data_aug/model_weight_huber1.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/data_aug/model_weight_huber1_worst_site.h5',
-               '/media/network_mriphysics/USC-PPG/AI_training/weights/groupnorm/model_weight_huber1.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/groupnorm/model_weight_huber1_worst_site.h5',
-               '/media/network_mriphysics/USC-PPG/AI_training/weights/baseline_weight_fix/model_weight_huber1.weights.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/baseline_weight_fix/model_weight_huber1_worst_site.weights.h5',
-               '/media/network_mriphysics/USC-PPG/AI_training/weights/cosine_lr/model_weight_huber1.weights.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/cosine_lr/model_weight_huber1_worst_site.weights.h5']
+model_paths = ['/media/network_mriphysics/USC-PPG/AI_training/weights/baseline_weight_fix/model_weight_huber1.weights.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/baseline_weight_fix/model_weight_huber1_worst_site.weights.h5',
+               '/media/network_mriphysics/USC-PPG/AI_training/weights/cosine_lr/model_weight_huber1.weights.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/cosine_lr/model_weight_huber1_worst_site.weights.h5',
+               '/media/network_mriphysics/USC-PPG/AI_training/weights/cosine_swa/model_weight_huber1.weights.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/cosine_swa/model_weight_huber1_worst_site.weights.h5',
+               '/media/network_mriphysics/USC-PPG/AI_training/weights/cosine_swa_2/model_weight_huber1.weights.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/cosine_swa_2/model_weight_huber1_worst_site.weights.h5',
+               '/media/network_mriphysics/USC-PPG/AI_training/weights/square_roi/model_weight_huber1.weights.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/square_roi/model_weight_huber1_worst_site.weights.h5',
+               '/media/network_mriphysics/USC-PPG/AI_training/weights/square_roi/model_weight_huber1_swa.weights.h5']
 
 def model_label(path):
     """
@@ -60,9 +61,9 @@ print(model_names)
 
 # ensembles: average the members' (full-size, 0-1) mask maps, then pick the ROI as for a single model
 ensembles = {
-    'ensemble_best3': ['groupnorm_best', 'baseline_weight_fix_best', 'cosine_lr_best'],
-    'ensemble_all6': ['groupnorm_best', 'groupnorm_worst_site', 'baseline_weight_fix_best',
-                      'baseline_weight_fix_worst_site', 'cosine_lr_best', 'cosine_lr_worst_site'],
+    'ensemble_best3': ['baseline_weight_fix_best', 'cosine_lr_best', 'square_roi_best'],
+    'ensemble_all6': ['baseline_weight_fix_best', 'baseline_weight_fix_worst_site', 'cosine_lr_best',
+                      'cosine_lr_worst_site', 'square_roi_best', 'square_roi_worst_site'],
 }
 for ensemble, members in ensembles.items():
     missing = [m for m in members if m not in model_names]
@@ -91,7 +92,7 @@ def get_model(i):
 
 # Path to image folder
 image_folder = '/media/network_mriphysics/USC-PPG/AI_training/loos_model/test/images'
-output_folder = '/media/network_mriphysics/USC-PPG/AI_training/results/end_ss_2'
+output_folder = '/media/network_mriphysics/USC-PPG/AI_training/results/end_ss_square_roi'
 
 def process_image(image_path):
     # Load image

@@ -430,22 +430,25 @@ def training_model(args, hparams=None):
     print("Val:", len2)
     print("Test:", len3)
 
+    # how training reads the curve from the mask map; the weights don't depend on it
+    curve_kwargs = dict(curve_roi=args.curve_roi, square_temperature=args.square_temperature)
     if args.mode == "hp_tuning":
         model = unet3d_best( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM),
                         kernel_size_ao  = eval(hparams[HP_KERNEL_SIZE_FIRST_LAST]),
                         kernel_size_body= eval(hparams[HP_KERNEL_SIZE_BODY]),
                         augment=args.augment == 1,
                         early_frame_weight=args.early_frame_weight,
+                        **curve_kwargs,
                         )
     elif args.model_name == "attn":
         print("Using attention with lr strategy")
-        model = unet3d_attention( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM), augment=args.augment == 1, early_frame_weight=args.early_frame_weight)
+        model = unet3d_attention( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM), augment=args.augment == 1, early_frame_weight=args.early_frame_weight, **curve_kwargs)
     elif args.model_name == "modified_attn":
         print("Using modified attention with lr strategy")
-        model = unet3d_modified_attention( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM), augment=args.augment == 1, early_frame_weight=args.early_frame_weight)
+        model = unet3d_modified_attention( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM), augment=args.augment == 1, early_frame_weight=args.early_frame_weight, **curve_kwargs)
     elif args.model_name == "best":
         print("Using best model")
-        model = unet3d_best( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM), augment=args.augment == 1, early_frame_weight=args.early_frame_weight)
+        model = unet3d_best( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM), augment=args.augment == 1, early_frame_weight=args.early_frame_weight, **curve_kwargs)
     
 #     keras.utils.plot_model(model, "model.png", show_shapes=True)
 
@@ -588,6 +591,8 @@ if __name__== "__main__":
     parser.add_argument("--lr_patience", type=int, default=7, help="epochs without val loss improvement before halving the learning rate (--lr_schedule plateau only)")
     parser.add_argument("--roi_method", type=str, default="square_fitness", choices=ROI_METHODS, help="inference: how the AIF ROI (<file>_mask.nii) is picked from the mask map. top20: 20 highest voxels anywhere; square: best 3x3 square in one slice, like the manual ROIs; square_fitness: of the 5 best squares, the one whose curve has the highest AIFitness")
     parser.add_argument("--swa_epochs", type=int, default=20, help="also save model_weight_huber1_swa.weights.h5, the average of the weights from the last N of --epochs epochs (0 to turn off)")
+    parser.add_argument("--curve_roi", type=str, default="mask", choices=CURVE_ROIS, help="training: how the curve that the loss compares to the manual AIF is read from the mask map. mask: mean weighted by the whole map (what runs before this flag got); square: soft pick of the best 3x3 square, matching --roi_method square at inference")
+    parser.add_argument("--square_temperature", type=float, default=SQUARE_TEMPERATURE, help="--curve_roi square only: softmax temperature over the squares' mean mask values; lower is closer to a hard pick of the top square")
     parser.add_argument("--mixed_precision", type=int, default=1, help="train with bfloat16 compute and float32 outputs/loss (training modes only)")
 
     args = parser.parse_args()

@@ -172,6 +172,38 @@ def computeQuality(tensor):
     return curve
     
 
+# how the training curve (the "vf" output) is read from the mask map:
+#   mask:   mean of the volume weighted by the whole mask map (every run before this flag)
+#   square: soft version of select_roi's 'square', i.e. the best 3x3 in-plane square, which is how the
+#           AIF ROI is picked at inference; trains the model to rank the right square first
+CURVE_ROIS = ('mask', 'square')
+SQUARE_TEMPERATURE = 0.05
+
+
+def squareCurve(tensors, temperature=SQUARE_TEMPERATURE):
+    """
+    differentiable stand-in for picking the best 3x3 in-plane square. every square is scored by its
+    mean mask value (as square_candidates in utils_vif does), relative to the scan's top square, a
+    softmax over all squares with this temperature turns the scores into weights, and the curve is
+    the weighted mean of the squares' mean curves. lower temperature = closer to a hard pick of the
+    top square: a square scoring 0.9 of the top one gets exp(-0.1 / 0.05) = 0.14 times its weight.
+    on cosine_lr's test-set maps, 0.05 puts nearly all the weight on the top 1-7 squares.
+    """
+    img, mask = tensors
+    # mean over a 3x3x1 box, zero padded at the edges (uniform_filter(mode='constant') in utils_vif)
+    box = tf.ones((3, 3, 1, 1, 1), tf.float32) / 9.0
+    score = tf.nn.conv3d(mask, box, strides=[1] * 5, padding='SAME')
+    # the top square's mean varies a lot between scans (0.44-0.77 for cosine_lr), so make it 1
+    # and the temperature means the same on every scan
+    score = score / tf.stop_gradient(tf.reduce_max(score, axis=(1, 2, 3, 4), keepdims=True) + 1e-8)
+    shape = tf.shape(score)
+    weights = tf.reshape(tf.nn.softmax(tf.reshape(score, (shape[0], -1)) / temperature, axis=-1), shape)
+    # sum over squares of weight * (box mean of img) = sum over voxels of (box sum of weights) * img,
+    # since the box is symmetric; this way the box filter runs on 1 channel instead of every frame
+    voxel_weights = tf.nn.conv3d(weights, box, strides=[1] * 5, padding='SAME')
+    return tf.reduce_sum(voxel_weights * img, axis=(1, 2, 3))
+
+
 def normalizeOutput(tensor):
 
     tensor_norm = (tensor - tf.reduce_min(tensor)) / (tf.reduce_max(tensor) - tf.reduce_min(tensor) + 1e-10)
@@ -232,9 +264,11 @@ class Augment3D(tf.keras.layers.Layer):
         return config
 
 
-def vif_outputs(input_img, features):
+def vif_outputs(input_img, features, curve_roi='mask', square_temperature=SQUARE_TEMPERATURE):
     """
     output tail shared by the unet3d_* models: mask, curve, mask volume and end of steady state.
+    curve_roi (see CURVE_ROIS) only changes how the curve is computed, not any weights, so a
+    checkpoint loads the same whichever it was trained with.
     every layer here runs in float32, so the whole-volume sums in computeCurve/getVolume
     don't overflow when the rest of the network runs in mixed precision
     """
@@ -245,8 +279,13 @@ def vif_outputs(input_img, features):
     binConv = Lambda(castTensor, name="cast", dtype='float32')(conv8)
     # pred AIF = original img SI * "binary mask"
     roiConv = Lambda(ROIs, name="roi", dtype='float32')([input_img, binConv])
-    # sum of pred AIF / binary mask voxels
-    curve = Lambda(computeCurve, name="vf", dtype='float32')([binConv, roiConv])
+    if curve_roi == 'mask':
+        # sum of pred AIF / binary mask voxels
+        curve = Lambda(computeCurve, name="vf", dtype='float32')([binConv, roiConv])
+    elif curve_roi == 'square':
+        curve = Lambda(squareCurve, arguments={'temperature': square_temperature}, name="vf", dtype='float32')([input_img, binConv])
+    else:
+        raise ValueError(f"curve_roi must be one of {CURVE_ROIS}, not {curve_roi!r}")
     # count volume
     mask_vol = Lambda(getVolume, name="vol", dtype='float32')(binConv)
 
@@ -378,7 +417,7 @@ def conv_block(x, filters, kernel_size, norm, legacy_norm=False):
 
 
 def unet3d(img_size, kernel_size_ao, kernel_size_body, nchannels, augment, norm, bottleneck_filters, bottleneck_block=None,
-           early_frame_weight=EARLY_FRAME_WEIGHT):
+           early_frame_weight=EARLY_FRAME_WEIGHT, curve_roi='mask', square_temperature=SQUARE_TEMPERATURE):
     """3-level 3D U-Net shared by the unet3d_* models; bottleneck_block(x, filters) optionally follows the bottleneck"""
     if norm not in ('all', 'legacy'):
         raise ValueError(f"norm must be 'all' or 'legacy', not {norm!r}")
@@ -408,7 +447,7 @@ def unet3d(img_size, kernel_size_ao, kernel_size_body, nchannels, augment, norm,
     up3 = concatenate([UpSampling3D(size=(2, 2, 2))(conv6), conv1], axis=-1)
     conv7 = conv_block(up3, 32, kernel_size_ao, norm, legacy_norm=True)
 
-    binConv, curve, mask_vol, end_of_steady_state = vif_outputs(input_img, conv7)
+    binConv, curve, mask_vol, end_of_steady_state = vif_outputs(input_img, conv7, curve_roi, square_temperature)
 
     model = tf.keras.models.Model(inputs=inputs, outputs=(binConv, curve, mask_vol, end_of_steady_state))
 
@@ -417,19 +456,22 @@ def unet3d(img_size, kernel_size_ao, kernel_size_body, nchannels, augment, norm,
     return model
 
 
-def unet3d_attention(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM, augment = False, norm = 'all', early_frame_weight = EARLY_FRAME_WEIGHT):
+def unet3d_attention(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM, augment = False, norm = 'all', early_frame_weight = EARLY_FRAME_WEIGHT, curve_roi = 'mask', square_temperature = SQUARE_TEMPERATURE):
     return unet3d(img_size, kernel_size_ao, kernel_size_body, nchannels, augment, norm,
-                  bottleneck_filters=256, bottleneck_block=attention_block, early_frame_weight=early_frame_weight)
+                  bottleneck_filters=256, bottleneck_block=attention_block, early_frame_weight=early_frame_weight,
+                  curve_roi=curve_roi, square_temperature=square_temperature)
 
 
-def unet3d_modified_attention(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM, augment = False, norm = 'all', early_frame_weight = EARLY_FRAME_WEIGHT):
+def unet3d_modified_attention(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM, augment = False, norm = 'all', early_frame_weight = EARLY_FRAME_WEIGHT, curve_roi = 'mask', square_temperature = SQUARE_TEMPERATURE):
     return unet3d(img_size, kernel_size_ao, kernel_size_body, nchannels, augment, norm,
-                  bottleneck_filters=256, bottleneck_block=modified_attention_block, early_frame_weight=early_frame_weight)
+                  bottleneck_filters=256, bottleneck_block=modified_attention_block, early_frame_weight=early_frame_weight,
+                  curve_roi=curve_roi, square_temperature=square_temperature)
 
 
-def unet3d_best(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM, augment = False, norm = 'all', early_frame_weight = EARLY_FRAME_WEIGHT):
+def unet3d_best(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM, augment = False, norm = 'all', early_frame_weight = EARLY_FRAME_WEIGHT, curve_roi = 'mask', square_temperature = SQUARE_TEMPERATURE):
     return unet3d(img_size, kernel_size_ao, kernel_size_body, nchannels, augment, norm,
-                  bottleneck_filters=320, early_frame_weight=early_frame_weight)
+                  bottleneck_filters=320, early_frame_weight=early_frame_weight,
+                  curve_roi=curve_roi, square_temperature=square_temperature)
 
 
 def load_vif_model(path, img_size, builder=unet3d_best):
