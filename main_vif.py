@@ -452,6 +452,14 @@ def training_model(args, hparams=None):
     
 #     keras.utils.plot_model(model, "model.png", show_shapes=True)
 
+    # fine-tuning: start from a checkpoint instead of random weights
+    if args.init_weights.strip():
+        print('Initializing from', args.init_weights)
+        if not load_vif_weights(model, args.init_weights):
+            print('WARNING: the end-of-steady-state head starts untrained')
+    # recompile for the curve loss's AIFitness term and the starting learning rate
+    compile_vif_model(model, args.early_frame_weight, args.fitness_weight, args.learning_rate)
+
     if args.mode == "hp_tuning":
         # batch_size = hparams[HP_BATCH_SIZE]
         batch_size = args.batch_size
@@ -593,6 +601,9 @@ if __name__== "__main__":
     parser.add_argument("--swa_epochs", type=int, default=20, help="also save model_weight_huber1_swa.weights.h5, the average of the weights from the last N of --epochs epochs (0 to turn off)")
     parser.add_argument("--curve_roi", type=str, default="mask", choices=CURVE_ROIS, help="training: how the curve that the loss compares to the manual AIF is read from the mask map. mask: mean weighted by the whole map (what runs before this flag got); square: soft pick of the best 3x3 square, matching --roi_method square at inference")
     parser.add_argument("--square_temperature", type=float, default=SQUARE_TEMPERATURE, help="--curve_roi square only: softmax temperature over the squares' mean mask values; lower is closer to a hard pick of the top square")
+    parser.add_argument("--fitness_weight", type=float, default=0.0, help="training: add this times the AIFitness points the predicted curve scores below the manual curve to the curve loss (0 = off, what runs before this flag got); see README for how the default suggestion was picked")
+    parser.add_argument("--init_weights", type=str, default=" ", help="training: start from this checkpoint instead of random weights (fine-tuning)")
+    parser.add_argument("--learning_rate", type=float, default=0.001, help="training: starting learning rate (the cosine schedule decays it to 1e-6)")
     parser.add_argument("--mixed_precision", type=int, default=1, help="train with bfloat16 compute and float32 outputs/loss (training modes only)")
 
     args = parser.parse_args()

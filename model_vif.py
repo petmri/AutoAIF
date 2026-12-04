@@ -91,11 +91,24 @@ EARLY_FRAMES = 10
 EARLY_FRAME_WEIGHT = 3.0
 
 
-def make_loss_huber(early_frame_weight=EARLY_FRAME_WEIGHT):
+def fitness_shortfall(y_true, y_pred):
+    """
+    how many AIFitness points the predicted curve scores below the manual one, 0 when it scores
+    as well or better, shape (batch,). AIFitness is a ratio of the curve to itself (peak, tail and
+    baseline over the mean), so neither curve needs normalizing. peak time is an argmax and gives
+    no gradient; the other 90% of the score does
+    """
+    y_true = tf.cast(y_true, tf.float32)
+    y_pred = tf.cast(y_pred, tf.float32)
+    return tf.nn.relu(tf.stop_gradient(quality_ultimate(None, y_true)) - quality_ultimate(None, y_pred))
+
+
+def make_loss_huber(early_frame_weight=EARLY_FRAME_WEIGHT, fitness_weight=0.0):
     """
     Huber loss (delta 1) between the true and predicted curves, each divided by its pre-contrast
     baseline; the first EARLY_FRAMES frames (baseline, upslope and usually the peak) count
-    early_frame_weight times as much as the rest. returns one loss per scan
+    early_frame_weight times as much as the rest. with fitness_weight > 0, plus fitness_weight
+    times fitness_shortfall. returns one loss per scan
     """
     def loss_huber(y_true, y_pred):
         y_true = tf.cast(y_true, tf.float32)
@@ -114,7 +127,10 @@ def make_loss_huber(early_frame_weight=EARLY_FRAME_WEIGHT):
         err = tf.abs(y_true_f - y_pred_f)
         huber = tf.where(err <= 1.0, 0.5 * tf.square(err), err - 0.5)
 
-        return 200 * tf.reduce_mean(huber * weights, axis=-1)
+        loss = 200 * tf.reduce_mean(huber * weights, axis=-1)
+        if fitness_weight > 0:
+            loss = loss + fitness_weight * fitness_shortfall(y_true, y_pred)
+        return loss
     return loss_huber
 
 
@@ -320,13 +336,14 @@ class SteadyStateFrameError(tf.keras.metrics.Metric):
         self.count.assign(0.0)
 
 
-def compile_vif_model(model, early_frame_weight=EARLY_FRAME_WEIGHT):
-    opt = tf.keras.optimizers.Adam(learning_rate=0.001)
+def compile_vif_model(model, early_frame_weight=EARLY_FRAME_WEIGHT, fitness_weight=0.0, learning_rate=0.001):
+    opt = tf.keras.optimizers.Adam(learning_rate=learning_rate)
+    vf_metrics = [quality_ultimate] + ([fitness_shortfall] if fitness_weight > 0 else [])
     model.compile(
         optimizer=opt,
-        loss={"cast": None, "vf": make_loss_huber(early_frame_weight), "vol": None, "end_of_steady_state": loss_steady_state},
+        loss={"cast": None, "vf": make_loss_huber(early_frame_weight, fitness_weight), "vol": None, "end_of_steady_state": loss_steady_state},
         loss_weights={"cast": None, "vf": 1.0, "vol": None, "end_of_steady_state": 0.2},
-        metrics={"vf": [quality_ultimate], "end_of_steady_state": [SteadyStateFrameError()]}
+        metrics={"vf": vf_metrics, "end_of_steady_state": [SteadyStateFrameError()]}
     )
 
 
