@@ -2,6 +2,7 @@
 import tensorflow as tf
 tf.executing_eagerly()
 import os
+import shutil
 import numpy as np
 import random
 
@@ -38,7 +39,9 @@ os.environ["TF_GPU_THREAD_MODE"] = "gpu_private"
 # os.environ["CUDA_VISIBLE_DEVICES"]="1"
 physical_devices = tf.config.list_physical_devices('GPU')
 # print(physical_devices)
-tf.config.experimental.set_memory_growth(physical_devices[0], True)
+# grow GPU memory as needed, so other processes can share the GPU; runs on the CPU when there is none
+for device in physical_devices:
+    tf.config.experimental.set_memory_growth(device, True)
 AUTOTUNE = tf.data.AUTOTUNE
 
 from model_vif import *
@@ -56,11 +59,12 @@ def inference_mode(args, file):
     print(volume_img.shape)
     volume_data = volume_img.get_fdata()
 
-    print('Preprocessing')
-    vol_pre = preprocessing(volume_data)
-
     print('Loading model')
     model, has_end_ss = load_vif_model(args.model_weight_path, (X_DIM, Y_DIM, Z_DIM, T_DIM))
+    grid = model_grid(model)
+
+    print(f'Preprocessing ({grid} grid)')
+    vol_pre = preprocessing(volume_data, grid)
 
     print('Prediction')
     y_pred = model.predict(vol_pre)
@@ -81,7 +85,7 @@ def inference_mode(args, file):
 
     # re-apply thresholded mask to volume
     print('Resizing volume (padding)')
-    mask = resize_mask(y_pred_mask, volume_data)
+    mask = resize_mask(y_pred_mask, volume_data, grid)
 
     mask = mask.squeeze()
     mask_img = nib.Nifti1Image(mask, volume_img.affine)
@@ -103,6 +107,15 @@ def inference_mode(args, file):
     roi = select_roi(mask, volume_data, args.roi_method)
     print(f'AIF ROI ({args.roi_method}): {int(roi.sum())} voxels')
     nib.save(nib.Nifti1Image(roi.astype(float), volume_img.affine), args.save_output_path + '/' + file + '_mask.nii')
+    # quality check: flag ROIs whose curve scores low on AIFitness for review (see LOW_AIFITNESS)
+    fitness = roi_fitness(volume_data[roi].mean(0))
+    review = bool(fitness < LOW_AIFITNESS)
+    if review:
+        print(f'WARNING: AIF ROI scores {fitness:.1f} AIFitness (< {LOW_AIFITNESS}), review {file}_mask.nii')
+    with open(os.path.join(args.save_output_path, file + '_aif_qc.json'), 'w', encoding='utf-8') as f:
+        json.dump({'AIFitness': round(fitness, 2), 'Review': review, 'ReviewBelowAIFitness': LOW_AIFITNESS,
+                   'MaskMapPeak': float(mask.max()), 'RoiMethod': args.roi_method,
+                   'RoiCenterVoxel': [int(round(v)) for v in np.argwhere(roi).mean(0)]}, f, indent=2)
 
     # remove rest of last file from input_path
     if args.input_path.endswith(".nii"):
@@ -245,7 +258,7 @@ class SiteValLoss(tf.keras.callbacks.Callback):
     def on_epoch_end(self, epoch, logs=None):
         site_loss = {}
         for site, records in self.site_records.items():
-            result = self.model.evaluate(get_eval_dataset(records, self.batch_size), verbose=0, return_dict=True)
+            result = self.model.evaluate(get_eval_dataset(records, self.batch_size, model_grid(self.model)), verbose=0, return_dict=True)
             site_loss[site] = float(result['loss'])
             logs[f'val_loss_{site}'] = site_loss[site]
         worst_site = max(site_loss, key=site_loss.get)
@@ -353,6 +366,13 @@ def training_model(args, hparams=None):
     val_set = []
     test_set = []
 
+    # cross-validation: the fold's splits come from --split_dir (see make_cv_splits.py); a copy goes
+    # next to the checkpoints, where the code below and the scoring scripts read it
+    if args.split_dir.strip():
+        os.makedirs(args.save_checkpoint_path, exist_ok=True)
+        for name in ('train_set.txt', 'val_set.txt', 'test_set.txt'):
+            shutil.copyfile(os.path.join(args.split_dir, name), os.path.join(args.save_checkpoint_path, name))
+
     # if no splits exist, create them
     if not os.path.exists(os.path.join(args.save_checkpoint_path,'train_set.txt')) and not os.path.exists(os.path.join(args.save_checkpoint_path,'val_set.txt')) and not os.path.exists(os.path.join(args.save_checkpoint_path,'test_set.txt')):
         for site in sites:
@@ -432,6 +452,9 @@ def training_model(args, hparams=None):
 
     # how training reads the curve from the mask map; the weights don't depend on it
     curve_kwargs = dict(curve_roi=args.curve_roi, square_temperature=args.square_temperature)
+    # U-Net kernel sizes along (x, y, z); inference reads them from the checkpoint
+    kernel_kwargs = dict(kernel_size_ao=parse_kernel_size(args.kernel_ao), kernel_size_body=parse_kernel_size(args.kernel_body),
+                         native_grid=args.grid == 'native')
     if args.mode == "hp_tuning":
         model = unet3d_best( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM),
                         kernel_size_ao  = eval(hparams[HP_KERNEL_SIZE_FIRST_LAST]),
@@ -442,13 +465,13 @@ def training_model(args, hparams=None):
                         )
     elif args.model_name == "attn":
         print("Using attention with lr strategy")
-        model = unet3d_attention( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM), augment=args.augment == 1, early_frame_weight=args.early_frame_weight, **curve_kwargs)
+        model = unet3d_attention( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM), augment=args.augment == 1, early_frame_weight=args.early_frame_weight, **curve_kwargs, **kernel_kwargs)
     elif args.model_name == "modified_attn":
         print("Using modified attention with lr strategy")
-        model = unet3d_modified_attention( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM), augment=args.augment == 1, early_frame_weight=args.early_frame_weight, **curve_kwargs)
+        model = unet3d_modified_attention( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM), augment=args.augment == 1, early_frame_weight=args.early_frame_weight, **curve_kwargs, **kernel_kwargs)
     elif args.model_name == "best":
         print("Using best model")
-        model = unet3d_best( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM), augment=args.augment == 1, early_frame_weight=args.early_frame_weight, **curve_kwargs)
+        model = unet3d_best( img_size        = (X_DIM, Y_DIM, Z_DIM, T_DIM), augment=args.augment == 1, early_frame_weight=args.early_frame_weight, **curve_kwargs, **kernel_kwargs)
     
 #     keras.utils.plot_model(model, "model.png", show_shapes=True)
 
@@ -475,29 +498,29 @@ def training_model(args, hparams=None):
             if tfrecord_file.endswith('.tfrecords'):
                 os.remove(os.path.join(TFRecord_path, tfrecord_file))
 
-    if not os.path.exists(TFRecord_path) or not os.listdir(TFRecord_path):
+    if is_split_record_folder(TFRecord_path):
+        # older layout: one record per scan, named by its position in this run's split (train_000 is train_set[0])
+        train_records = sorted(os.path.join(TFRecord_path, f) for f in os.listdir(TFRecord_path) if f.startswith('train') and f.endswith('.tfrecords'))
+        val_records = sorted(os.path.join(TFRecord_path, f) for f in os.listdir(TFRecord_path) if f.startswith('val') and f.endswith('.tfrecords'))
+    else:
+        # one record per scan, named after the scan, so any split (e.g. every cross-validation fold) can
+        # share the folder; write the ones this split needs that aren't there yet
         os.makedirs(TFRecord_path, exist_ok=True)
-        imgs = [os.path.join(DATASET_DIR, img.replace('/', '/images/')) for img in train_set]
-        masks = [os.path.join(DATASET_DIR, mask.replace('/', '/masks/').replace('desc-hmc_DCE', 'label-AIF_mask')) for mask in train_set]
-        assert len(imgs) == len(masks)
-        for i in range(len(imgs)):
-            assert imgs[i].split('/')[-1].split('_')[0] == masks[i].split('/')[-1].split('_')[0]
-        write_records(imgs, masks, 1, f'{TFRecord_path}/train')
+        missing = [scan for scan in train_set + val_set if not os.path.exists(scan_record_path(TFRecord_path, scan))]
+        if missing:
+            print(f'Writing {len(missing)} TFRecords to {TFRecord_path}')
+        for i, scan in enumerate(missing):
+            print(f'writing record {i + 1} of {len(missing)}: {scan}')
+            write_scan_record(DATASET_DIR, scan, scan_record_path(TFRecord_path, scan), args.grid)
+        # in split order, which the site balancing and per-site val loss below rely on
+        train_records = [scan_record_path(TFRecord_path, scan) for scan in train_set]
+        val_records = [scan_record_path(TFRecord_path, scan) for scan in val_set]
+    if not tfrecords_are_current(sorted(train_records), args.grid) or not tfrecords_are_current(sorted(val_records), args.grid):
+        raise RuntimeError(f'TFRecords in {TFRecord_path} are out of date (written by an older serialize_example) or not on the '
+                           f'{args.grid} grid; rerun with --rebuild_tfrecords 1, or point --tfrecord_path at a folder for {args.grid} records')
 
-        imgs = [os.path.join(DATASET_DIR, img.replace('/', '/images/')) for img in val_set]
-        masks = [os.path.join(DATASET_DIR, mask.replace('/', '/masks/').replace('desc-hmc_DCE', 'label-AIF_mask')) for mask in val_set]
-        assert len(imgs) == len(masks)
-        for i in range(len(imgs)):
-            assert imgs[i].split('/')[-1].split('_')[0] == masks[i].split('/')[-1].split('_')[0]
-        write_records(imgs, masks, 1, f'{TFRecord_path}/val')
-
-    train_records=[os.path.join(TFRecord_path, f) for f in os.listdir(TFRecord_path) if f.startswith('train') and f.endswith('.tfrecords')]
-    val_records=[os.path.join(TFRecord_path, f) for f in os.listdir(TFRecord_path) if f.startswith('val') and f.endswith('.tfrecords')]
-    if not tfrecords_are_current(sorted(train_records)) or not tfrecords_are_current(sorted(val_records)):
-        raise RuntimeError(f'TFRecords in {TFRecord_path} are out of date (written by an older serialize_example), rerun with --rebuild_tfrecords 1')
-
-    # records are written in split order (train_000 is train_set[0]), so a record's index gives its site
-    train_records = sorted(train_records)
+    # records are in split order (train_records[i] is train_set[i]), so a record's index gives its site
+    train_records = list(train_records)
     train_sites = None
     if args.site_balance != 1.0:
         if len(train_records) == len(train_set):
@@ -507,15 +530,17 @@ def training_model(args, hparams=None):
         else:
             print(f"WARNING: {len(train_records)} train records but {len(train_set)} train scans; the records are from a different split, "
                   "so site balancing is off (rerun with --rebuild_tfrecords 1)")
+    # native-grid scans may not be square in-plane, so their x/y swap happens in the dataset (see random_inplane_swap)
     train_data = get_batched_dataset(train_records, batch_size=batch_size, shuffle_size=50,
-                                     file_sites=train_sites, site_balance=args.site_balance)
-    val_data = get_batched_dataset(val_records, batch_size=batch_size, shuffle_size=1)
+                                     file_sites=train_sites, site_balance=args.site_balance, grid=args.grid,
+                                     inplane_swap=args.grid == 'native' and args.augment == 1)
+    val_data = get_batched_dataset(val_records, batch_size=batch_size, shuffle_size=1, grid=args.grid)
 
     log_file = os.path.join(args.save_checkpoint_path,'log.txt')
     callbacks_site = []
     if len(val_records) == len(val_set):
         site_records = {}
-        for record, scan in zip(sorted(val_records), val_set):
+        for record, scan in zip(val_records, val_set):
             site_records.setdefault(scan.split('/')[0], []).append(record)
         print("Val scans per site:", {site: len(records) for site, records in site_records.items()})
         callbacks_site = [SiteValLoss(site_records, batch_size, log_file)]
@@ -544,7 +569,7 @@ def training_model(args, hparams=None):
     if args.swa_epochs > 0:
         swa_path = os.path.join(args.save_checkpoint_path, 'model_weight_huber1_swa.weights.h5')
         # one finite pass over val (val_data repeats forever, so evaluate on it would never return)
-        swa_callbacks = [WeightAverage(swa_path, args.swa_epochs, args.epochs, get_eval_dataset(sorted(val_records), batch_size), log_file)]
+        swa_callbacks = [WeightAverage(swa_path, args.swa_epochs, args.epochs, get_eval_dataset(sorted(val_records), batch_size, args.grid), log_file)]
     if args.mode == "hp_tuning":
         log_dir = "logs/hp_tuning/" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     else:
@@ -604,9 +629,17 @@ if __name__== "__main__":
     parser.add_argument("--fitness_weight", type=float, default=0.0, help="training: add this times the AIFitness points the predicted curve scores below the manual curve to the curve loss (0 = off, what runs before this flag got); see README for how the default suggestion was picked")
     parser.add_argument("--init_weights", type=str, default=" ", help="training: start from this checkpoint instead of random weights (fine-tuning)")
     parser.add_argument("--learning_rate", type=float, default=0.001, help="training: starting learning rate (the cosine schedule decays it to 1e-6)")
+    parser.add_argument("--kernel_ao", type=str, default="3,11,11", help="training: Conv3D kernel size of the first and last U-Net blocks along x,y,z (the input is x, y, z, time). The default spans 3 voxels in x and 11 in y and through the slices; 11,11,3 is wide in-plane and thin through the thick slices. Inference reads it from the checkpoint")
+    parser.add_argument("--kernel_body", type=str, default="3,7,7", help="training: Conv3D kernel size of the other U-Net blocks along x,y,z (e.g. 7,7,3); see --kernel_ao")
+    parser.add_argument("--split_dir", type=str, default=" ", help="training: read train/val/test_set.txt from this folder (a cross-validation fold from make_cv_splits.py) instead of the checkpoint folder")
+    parser.add_argument("--grid", type=str, default="resampled", choices=GRIDS, help="training: the voxel grid the model sees. resampled: every scan zoomed to 256x256x32 (what runs before this flag got); native: each scan's own voxels, zero padded to a multiple of 8 (needs --batch_size 1, --model_name best and its own --tfrecord_path). Time is resampled to 32 frames either way. Inference reads it from the checkpoint")
     parser.add_argument("--mixed_precision", type=int, default=1, help="train with bfloat16 compute and float32 outputs/loss (training modes only)")
 
     args = parser.parse_args()
+
+    if args.grid == 'native' and args.mode != 'inference' and (args.batch_size != 1 or args.model_name != 'best'):
+        # native-grid scans differ in size, and the attention blocks reshape to a fixed size
+        parser.error('--grid native needs --batch_size 1 and --model_name best')
 
     # both must be set before any model is built
     if args.deterministic == 1:

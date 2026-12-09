@@ -41,7 +41,11 @@ model_paths = ['/media/network_mriphysics/USC-PPG/AI_training/weights/cosine_lr/
                '/media/network_mriphysics/USC-PPG/AI_training/weights/fitness_ft/model_weight_huber1.weights.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/fitness_ft/model_weight_huber1_worst_site.weights.h5',
                '/media/network_mriphysics/USC-PPG/AI_training/weights/fitness_ft/model_weight_huber1_swa.weights.h5',
                '/media/network_mriphysics/USC-PPG/AI_training/weights/fitness_ft_ctrl/model_weight_huber1.weights.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/fitness_ft_ctrl/model_weight_huber1_worst_site.weights.h5',
-               '/media/network_mriphysics/USC-PPG/AI_training/weights/fitness_ft_ctrl/model_weight_huber1_swa.weights.h5']
+               '/media/network_mriphysics/USC-PPG/AI_training/weights/fitness_ft_ctrl/model_weight_huber1_swa.weights.h5',
+               '/media/network_mriphysics/USC-PPG/AI_training/weights/kernel_inplane/model_weight_huber1.weights.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/kernel_inplane/model_weight_huber1_worst_site.weights.h5',
+               '/media/network_mriphysics/USC-PPG/AI_training/weights/kernel_inplane/model_weight_huber1_swa.weights.h5',
+               '/media/network_mriphysics/USC-PPG/AI_training/weights/native_grid/model_weight_huber1.weights.h5', '/media/network_mriphysics/USC-PPG/AI_training/weights/native_grid/model_weight_huber1_worst_site.weights.h5',
+               '/media/network_mriphysics/USC-PPG/AI_training/weights/native_grid/model_weight_huber1_swa.weights.h5']
 
 def model_label(path):
     """
@@ -93,13 +97,14 @@ def get_model(i):
 
 # Path to image folder
 image_folder = '/media/network_mriphysics/USC-PPG/AI_training/loos_model/test/images'
-output_folder = '/media/network_mriphysics/USC-PPG/AI_training/results/end_ss_fitness_ft'
+output_folder = '/media/network_mriphysics/USC-PPG/AI_training/results/native_grid'
 
 def process_image(image_path):
     # Load image
     volume_img = nib.load(image_path)
     volume_data = volume_img.get_fdata()
-    vol_pre = preprocessing(volume_data)
+    # model input per voxel grid (resampled or native, read from each checkpoint)
+    vol_pre = {}
 
     vfs = []
     masks = []
@@ -109,9 +114,12 @@ def process_image(image_path):
         print(i, model_names[i], model_weight)
         model = get_model(i)
 
-        y_pred_mask, y_pred_vf = model.predict(vol_pre)[:2]
+        grid = model_grid(model)
+        if grid not in vol_pre:
+            vol_pre[grid] = preprocessing(volume_data, grid)
+        y_pred_mask, y_pred_vf = model.predict(vol_pre[grid])[:2]
         y_pred_mask = y_pred_mask.astype(float)
-        mask_maps[model_names[i]] = resize_mask(y_pred_mask, volume_data)
+        mask_maps[model_names[i]] = resize_mask(y_pred_mask, volume_data, grid)
     for ensemble, members in ensembles.items():
         mask_maps[ensemble] = np.mean([mask_maps[m] for m in members], axis=0)
 

@@ -269,7 +269,8 @@ class Augment3D(tf.keras.layers.Layer):
         u = tf.random.uniform((4,))
         for i, axis in enumerate((1, 2, 3)):
             x = tf.cond(u[i] < 0.5, lambda x=x, axis=axis: tf.reverse(x, [axis]), lambda x=x: x)
-        if x.shape[1] == x.shape[2]:
+        # sizes unknown when built for the native grid; random_inplane_swap in utils_vif does it there
+        if x.shape[1] is not None and x.shape[1] == x.shape[2]:
             x = tf.cond(u[3] < 0.5, lambda: tf.transpose(x, [0, 2, 1, 3, 4]), lambda: x)
         log_scale = tf.random.uniform((), np.log(self.scale_range[0]), np.log(self.scale_range[1]))
         return x * tf.exp(log_scale)
@@ -410,6 +411,13 @@ def modified_attention_block(x, filters):
     return out
 
 
+# default kernel sizes, those of every checkpoint trained before --kernel_ao/--kernel_body. Conv3D kernels
+# apply to the input's axes in order and the input is (x, y, z, time), so these span 3 voxels in x,
+# 11 (7) in y and 11 (7) through the slices
+KERNEL_SIZE_AO = (3, 11, 11)
+KERNEL_SIZE_BODY = (3, 7, 7)
+
+
 NORM_GROUPS = 8
 
 
@@ -434,14 +442,20 @@ def conv_block(x, filters, kernel_size, norm, legacy_norm=False):
 
 
 def unet3d(img_size, kernel_size_ao, kernel_size_body, nchannels, augment, norm, bottleneck_filters, bottleneck_block=None,
-           early_frame_weight=EARLY_FRAME_WEIGHT, curve_roi='mask', square_temperature=SQUARE_TEMPERATURE):
+           early_frame_weight=EARLY_FRAME_WEIGHT, curve_roi='mask', square_temperature=SQUARE_TEMPERATURE,
+           native_grid=False):
     """3-level 3D U-Net shared by the unet3d_* models; bottleneck_block(x, filters) optionally follows the bottleneck"""
     if norm not in ('all', 'legacy'):
         raise ValueError(f"norm must be 'all' or 'legacy', not {norm!r}")
 
+    if native_grid:
+        # scans keep their own voxels (see GRIDS in utils_vif), so any size that's a multiple of 8
+        img_size = (None, None, None)
     inputs = tf.keras.layers.Input((img_size[0], img_size[1], img_size[2], nchannels))
+    # marks native-grid checkpoints (see checkpoint_grid)
+    model_input = NativeGridInput()(inputs) if native_grid else inputs
     # training-time augmentation; the curve is computed from the augmented volume so it matches the mask
-    input_img = Augment3D(enabled=augment, name='augment')(inputs)
+    input_img = Augment3D(enabled=augment, name='augment')(model_input)
 
     # encoder
     conv1 = conv_block(input_img, 32, kernel_size_ao, norm, legacy_norm=True)
@@ -473,36 +487,97 @@ def unet3d(img_size, kernel_size_ao, kernel_size_body, nchannels, augment, norm,
     return model
 
 
-def unet3d_attention(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM, augment = False, norm = 'all', early_frame_weight = EARLY_FRAME_WEIGHT, curve_roi = 'mask', square_temperature = SQUARE_TEMPERATURE):
+def unet3d_attention(img_size = (None, None, None), kernel_size_ao=KERNEL_SIZE_AO, kernel_size_body=KERNEL_SIZE_BODY, nchannels = T_DIM, augment = False, norm = 'all', early_frame_weight = EARLY_FRAME_WEIGHT, curve_roi = 'mask', square_temperature = SQUARE_TEMPERATURE, native_grid = False):
     return unet3d(img_size, kernel_size_ao, kernel_size_body, nchannels, augment, norm,
                   bottleneck_filters=256, bottleneck_block=attention_block, early_frame_weight=early_frame_weight,
-                  curve_roi=curve_roi, square_temperature=square_temperature)
+                  curve_roi=curve_roi, square_temperature=square_temperature, native_grid=native_grid)
 
 
-def unet3d_modified_attention(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM, augment = False, norm = 'all', early_frame_weight = EARLY_FRAME_WEIGHT, curve_roi = 'mask', square_temperature = SQUARE_TEMPERATURE):
+def unet3d_modified_attention(img_size = (None, None, None), kernel_size_ao=KERNEL_SIZE_AO, kernel_size_body=KERNEL_SIZE_BODY, nchannels = T_DIM, augment = False, norm = 'all', early_frame_weight = EARLY_FRAME_WEIGHT, curve_roi = 'mask', square_temperature = SQUARE_TEMPERATURE, native_grid = False):
     return unet3d(img_size, kernel_size_ao, kernel_size_body, nchannels, augment, norm,
                   bottleneck_filters=256, bottleneck_block=modified_attention_block, early_frame_weight=early_frame_weight,
-                  curve_roi=curve_roi, square_temperature=square_temperature)
+                  curve_roi=curve_roi, square_temperature=square_temperature, native_grid=native_grid)
 
 
-def unet3d_best(img_size = (None, None, None), kernel_size_ao=(3, 11, 11), kernel_size_body=(3, 7, 7), nchannels = T_DIM, augment = False, norm = 'all', early_frame_weight = EARLY_FRAME_WEIGHT, curve_roi = 'mask', square_temperature = SQUARE_TEMPERATURE):
+def unet3d_best(img_size = (None, None, None), kernel_size_ao=KERNEL_SIZE_AO, kernel_size_body=KERNEL_SIZE_BODY, nchannels = T_DIM, augment = False, norm = 'all', early_frame_weight = EARLY_FRAME_WEIGHT, curve_roi = 'mask', square_temperature = SQUARE_TEMPERATURE, native_grid = False):
     return unet3d(img_size, kernel_size_ao, kernel_size_body, nchannels, augment, norm,
                   bottleneck_filters=320, early_frame_weight=early_frame_weight,
-                  curve_roi=curve_roi, square_temperature=square_temperature)
+                  curve_roi=curve_roi, square_temperature=square_temperature, native_grid=native_grid)
+
+
+class NativeGridInput(tf.keras.layers.Layer):
+    """identity on the input of a native-grid model. Checkpoints name a layer's group after its class
+    (native_grid_input), which is how checkpoint_grid tells native-grid checkpoints apart"""
+    def call(self, x):
+        return x
+
+
+def model_grid(model):
+    """'native' or 'resampled': the voxel grid a model built by unet3d takes (GRIDS in utils_vif)"""
+    return 'native' if any(isinstance(layer, NativeGridInput) for layer in model.layers) else 'resampled'
+
+
+def checkpoint_grid(path):
+    """'native' or 'resampled': the voxel grid the checkpoint at path was trained on"""
+    import h5py
+    found = []
+    try:
+        with h5py.File(path, 'r') as f:
+            f.visit(lambda name: found.append(name) if name.split('/')[-1] == 'native_grid_input' else None)
+    except OSError:
+        pass
+    return 'native' if found else 'resampled'
+
+
+def parse_kernel_size(text):
+    """'11,11,3' or '(11, 11, 3)' -> (11, 11, 3): Conv3D kernel size along x, y, z"""
+    size = tuple(int(v) for v in text.strip().strip('()').split(','))
+    if len(size) != 3 or min(size) < 1:
+        raise ValueError(f'kernel size needs 3 positive integers (x, y, z), not {text!r}')
+    return size
+
+
+def checkpoint_kernel_sizes(path):
+    """
+    (kernel_size_ao, kernel_size_body) of the U-Net in a checkpoint, read from its weight shapes: the
+    first/last blocks are the 32-filter convs, the body's first block the 64-filter ones.
+    falls back to the defaults if the file can't be read that way
+    """
+    import h5py
+    found = {32: set(), 64: set()}
+    def visit(name, obj):
+        if isinstance(obj, h5py.Dataset) and len(obj.shape) == 5 and not name.startswith('optimizer'):
+            spatial, out_filters = tuple(int(v) for v in obj.shape[:3]), int(obj.shape[4])
+            if out_filters in found and spatial != (1, 1, 1):
+                found[out_filters].add(spatial)
+    try:
+        with h5py.File(path, 'r') as f:
+            f.visititems(visit)
+    except OSError:
+        return KERNEL_SIZE_AO, KERNEL_SIZE_BODY
+    if len(found[32]) != 1 or len(found[64]) != 1:
+        return KERNEL_SIZE_AO, KERNEL_SIZE_BODY
+    return found[32].pop(), found[64].pop()
 
 
 def load_vif_model(path, img_size, builder=unet3d_best):
     """
-    build a model whose layout matches the checkpoint at path and load it: the current layout
-    (norm='all') or, for checkpoints trained before it, norm='legacy'.
+    build a model whose layout matches the checkpoint at path and load it: its kernel sizes and voxel
+    grid (model_grid(model) says which, for preprocessing), and the current layout (norm='all') or,
+    for checkpoints trained before it, norm='legacy'.
     returns (model, has_end_of_steady_state_head)
     """
+    kernel_size_ao, kernel_size_body = checkpoint_kernel_sizes(path)
+    kernels = dict(kernel_size_ao=kernel_size_ao, kernel_size_body=kernel_size_body,
+                   native_grid=checkpoint_grid(path) == 'native')
+    if (kernel_size_ao, kernel_size_body) != (KERNEL_SIZE_AO, KERNEL_SIZE_BODY):
+        print(f'{path}: kernel sizes {kernel_size_ao} / {kernel_size_body}')
     try:
-        model = builder(img_size=img_size, norm='all')
+        model = builder(img_size=img_size, norm='all', **kernels)
         has_end_ss = load_vif_weights(model, path)
     except ValueError:
         print(f'{path} predates GroupNorm in every conv block, loading it with the legacy layout')
-        model = builder(img_size=img_size, norm='legacy')
+        model = builder(img_size=img_size, norm='legacy', **kernels)
         has_end_ss = load_vif_weights(model, path)
     model.trainable = False
     return model, has_end_ss

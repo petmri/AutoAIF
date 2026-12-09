@@ -35,33 +35,40 @@ TFRECORD_VERSION = 3
 # images are stored as float16 (values are min-max normalized to [0, 1]) to halve read time
 TFRECORD_IMAGE_DTYPE = tf.float16
 TFRECORD_COMPRESSION = "GZIP"
+# the voxel grid the model sees. resampled: every scan zoomed to X_DIM x Y_DIM x Z_DIM, so slices are
+# interpolated (12-14 -> 32) or merged (40 -> 32) depending on the site. native: each scan's own voxels,
+# zero padded at the end of x, y and z to a multiple of GRID_MULTIPLE (the U-Net pools 3 times).
+# time is resampled to T_DIM frames either way: the frames are the model's channels.
+GRIDS = ('resampled', 'native')
+GRID_MULTIPLE = 8
 
-def preprocessing(vol):
-    
-    # make image arrays of uniform size
-    batch_images = np.empty((1, X_DIM, Y_DIM, Z_DIM, T_DIM))
-    vol_crop = np.zeros([X_DIM, Y_DIM, Z_DIM, T_DIM])
-    # normalize to [0,1]
+def model_grid_volume(vol, grid='resampled'):
+    """a [0, 1]-normalized (x, y, z, t) volume on the model's grid (see GRIDS), float32"""
+    if grid == 'resampled':
+        out = scipy.ndimage.zoom(vol, (X_DIM / vol.shape[0], Y_DIM / vol.shape[1], Z_DIM / vol.shape[2], T_DIM / vol.shape[3]), order=1)
+    elif grid == 'native':
+        out = scipy.ndimage.zoom(vol, (1, 1, 1, T_DIM / vol.shape[3]), order=1)
+        out = pad_to_grid(out)
+    else:
+        raise ValueError(f'grid must be one of {GRIDS}, not {grid!r}')
+    return out.astype(np.float32)
+
+def pad_to_grid(a):
+    """zero pad the first 3 axes at the end to a multiple of GRID_MULTIPLE"""
+    pad = [(0, -n % GRID_MULTIPLE) for n in a.shape[:3]] + [(0, 0)] * (a.ndim - 3)
+    return np.pad(a, pad)
+
+def preprocessing(vol, grid='resampled'):
+    """(1, x, y, z, t) model input: normalized to [0, 1] and put on the model's grid (see GRIDS)"""
     vol = (vol-np.min(vol)) / ((np.max(vol)-np.min(vol)))
-
-    # resample to 256x256x32 and 32 time points (interpolation order 1 = linear)
-    vol_crop = scipy.ndimage.zoom(vol, (X_DIM / vol.shape[0], Y_DIM / vol.shape[1], Z_DIM / vol.shape[2], T_DIM / vol.shape[3]), order=1)
-
-    # plot the first slice of the first volume
-    # plt.imshow(vol_crop[:,:,0,0])
-    # plt.show()
-    
-    batch_images[0] = vol_crop
-    
-    del vol_crop, vol
-
-    return batch_images
+    return model_grid_volume(vol, grid)[np.newaxis]
 
 
-def resize_mask(mask, vol):
-
-    # mask_rz = np.zeros([mask.shape[0], X_DIM, Y_DIM, Z_DIM], dtype=float)
-    # mask_rz = mask[:,:,:,:,0]
+def resize_mask(mask, vol, grid='resampled'):
+    """(1, x, y, z, 1) mask from the model's grid back to the volume's own voxels"""
+    if grid == 'native':
+        # drop the padding
+        return mask[:, :vol.shape[0], :vol.shape[1], :vol.shape[2]]
 
     # restore mask to original size
     mask_rz = scipy.ndimage.zoom(mask, (1, vol.shape[0] / X_DIM, vol.shape[1] / Y_DIM, vol.shape[2] / Z_DIM, 1), order=1)
@@ -153,7 +160,7 @@ def _steady_state_end_norm_from_json(mask_path, original_t_dim):
 
     return np.float32(end_idx_resampled / float(T_DIM - 1))
 
-def serialize_example(img: str, mask: str) -> tf.train.Example:
+def serialize_example(img: str, mask: str, grid: str = 'resampled') -> tf.train.Example:
     # convert to numpy array
     # nii0 = np.asanyarray(nib.load(img).dataobj)
     # 
@@ -176,12 +183,12 @@ def serialize_example(img: str, mask: str) -> tf.train.Example:
     if len(mask.shape) == 4:
         mask = mask[:,:,:,0]
 
-    # resample volume
-    vol_crop = scipy.ndimage.zoom(vol, (X_DIM / vol.shape[0], Y_DIM / vol.shape[1], Z_DIM / vol.shape[2], T_DIM / vol.shape[3]), order=1)
-
-    # resample mask
-    mask_crop = np.zeros([X_DIM, Y_DIM, Z_DIM])
-    mask_crop = scipy.ndimage.zoom(mask, (X_DIM / mask.shape[0], Y_DIM / mask.shape[1], Z_DIM / mask.shape[2]), order=1)
+    # volume and mask on the model's grid
+    vol_crop = model_grid_volume(vol, grid)
+    if grid == 'native':
+        mask_crop = pad_to_grid(mask.astype(np.float32))
+    else:
+        mask_crop = scipy.ndimage.zoom(mask, (X_DIM / mask.shape[0], Y_DIM / mask.shape[1], Z_DIM / mask.shape[2]), order=1)
 
     #True VF
     mask_train_ = np.expand_dims(mask_crop, axis=3)
@@ -194,7 +201,7 @@ def serialize_example(img: str, mask: str) -> tf.train.Example:
     vol_crop = vol_crop.astype(np.float32)
 
     #CoM
-    ii, jj, kk = np.meshgrid(np.arange(X_DIM), np.arange(Y_DIM), np.arange(Z_DIM), indexing='ij')
+    ii, jj, kk = np.meshgrid(*[np.arange(n) for n in mask_crop.shape], indexing='ij')
     ii = ii.astype(np.float32)
     jj = jj.astype(np.float32)
     kk = kk.astype(np.float32)
@@ -218,12 +225,13 @@ def serialize_example(img: str, mask: str) -> tf.train.Example:
         'curve': _bytes_feature(tf.io.serialize_tensor(intensities).numpy()),
         'steady_state_end': _float_feature(steady_state_end_norm),
         'record_version': _int64_feature(TFRECORD_VERSION),
+        'grid': _int64_feature(GRIDS.index(grid)),
     }
 
     example_proto = tf.train.Example(features=tf.train.Features(feature=feature))
     return example_proto
 
-def write_records(niis, masks, n_per_record: int, outfile: str) -> None:
+def write_records(niis, masks, n_per_record: int, outfile: str, grid: str = 'resampled') -> None:
     """
     store list of niftis (and associated mask) into tfrecords for use as dataset
     """
@@ -239,30 +247,54 @@ def write_records(niis, masks, n_per_record: int, outfile: str) -> None:
             options= tf.io.TFRecordOptions(compression_type=TFRECORD_COMPRESSION)
         ) as writer:
             for nii, mask in zip(niis[shard:shard+n_per_record], masks[shard:shard+n_per_record]):
-                example = serialize_example(img=nii, mask=mask)
+                example = serialize_example(img=nii, mask=mask, grid=grid)
                 writer.write(example.SerializeToString())
 
 
-def tfrecords_are_current(files) -> bool:
-    """check the first record was written by the current serialize_example"""
+def is_split_record_folder(folder) -> bool:
+    """whether folder holds records named by split position (train_000-of-305...), the layout before scan_record_path"""
+    return os.path.isdir(folder) and any(f.startswith(('train_', 'val_')) and f.endswith('.tfrecords') for f in os.listdir(folder))
+
+def scan_record_path(folder, scan: str) -> str:
+    """record of one scan ('<site>/<file>.nii.gz', as in the split files), shared by every split that uses it"""
+    site, name = scan.split('/')
+    name = name.removesuffix('.gz').removesuffix('.nii')
+    return os.path.join(folder, f'scan_{site}__{name}.tfrecords')
+
+def write_scan_record(dataset_dir, scan: str, path: str, grid: str = 'resampled') -> None:
+    """write one scan's record; via a temporary file, so an interrupted write never leaves a partial record"""
+    img = os.path.join(dataset_dir, scan.replace('/', '/images/'))
+    mask = os.path.join(dataset_dir, scan.replace('/', '/masks/').replace('desc-hmc_DCE', 'label-AIF_mask'))
+    tmp = path + '.tmp'
+    with tf.io.TFRecordWriter(tmp, options=tf.io.TFRecordOptions(compression_type=TFRECORD_COMPRESSION)) as writer:
+        writer.write(serialize_example(img=img, mask=mask, grid=grid).SerializeToString())
+    os.replace(tmp, path)
+
+def tfrecords_are_current(files, grid: str = 'resampled') -> bool:
+    """check the first record was written by the current serialize_example, on this grid"""
     if not files:
         return False
     record = next(iter(tf.data.TFRecordDataset(files[0], compression_type=TFRECORD_COMPRESSION)))
     feature = tf.train.Example.FromString(record.numpy()).features.feature
-    return 'record_version' in feature and feature['record_version'].int64_list.value[0] == TFRECORD_VERSION
+    # records from before the grid feature are resampled
+    record_grid = GRIDS[feature['grid'].int64_list.value[0]] if 'grid' in feature else 'resampled'
+    return ('record_version' in feature and feature['record_version'].int64_list.value[0] == TFRECORD_VERSION
+            and record_grid == grid)
 
 
-def parse_1_example(example) -> tf.Tensor:
+def parse_1_example(example, grid='resampled') -> tf.Tensor:
     # stays float16 through shuffle/batch to save host memory; get_batched_dataset casts it
     X = tf.io.parse_tensor(example['image_raw'], out_type=TFRECORD_IMAGE_DTYPE)
     curve = tf.io.parse_tensor(example['curve'], out_type=tf.float32)
-    X = tf.ensure_shape(X, (X_DIM, Y_DIM, Z_DIM, T_DIM))
+    # native-grid scans differ in size
+    X = tf.ensure_shape(X, (X_DIM, Y_DIM, Z_DIM, T_DIM) if grid == 'resampled' else (None, None, None, T_DIM))
     curve = tf.ensure_shape(curve, (T_DIM,))
     end_ss = tf.cast(example['steady_state_end'], tf.float32)
     end_ss = tf.expand_dims(end_ss, axis=-1)
     end_ss = tf.ensure_shape(end_ss, (1,))
 
-    dummy_mask = tf.zeros((X_DIM, Y_DIM, Z_DIM, 1), dtype=tf.float32)
+    # placeholder target for the mask output, which has no loss
+    dummy_mask = tf.zeros_like(X[..., :1], dtype=tf.float32)
     dummy_vol = tf.zeros((), dtype=tf.float32)
 
     return X, {
@@ -308,8 +340,19 @@ def training_file_names(files, file_sites=None, site_balance: float = 1.0) -> tf
                .shuffle(len(files)).repeat() for site in sites]
     return tf.data.Dataset.sample_from_datasets(streams, weights=[probabilities[s] for s in sites])
 
+def random_inplane_swap(X, y):
+    """
+    swap x and y in half the scans. Augment3D does this in the model for the resampled grid, but there
+    the two axes are equal; a native-grid scan can be 208 x 256, and the model's XLA graph can't
+    take both orientations from one branch, so for native-grid training it's done here
+    """
+    swap = tf.random.uniform(()) < 0.5
+    X = tf.cond(swap, lambda: tf.transpose(X, [1, 0, 2, 3]), lambda: X)
+    return X, dict(y, cast=tf.zeros_like(X[..., :1], dtype=tf.float32))
+
 def get_batched_dataset(files, batch_size: int = 32, shuffle_size: int=1024,
-                        file_sites=None, site_balance: float = 1.0) -> tf.data.Dataset:
+                        file_sites=None, site_balance: float = 1.0, grid: str = 'resampled',
+                        inplane_swap: bool = False) -> tf.data.Dataset:
     # each example is ~134 MB, so every buffered element is expensive: parallelism and buffers are
     # fixed rather than AUTOTUNE'd, because autotune grows its buffers toward half of host RAM
     # (per dataset) once the pipeline outpaces the GPU, which got training OOM-killed at 27 GB.
@@ -321,7 +364,12 @@ def get_batched_dataset(files, batch_size: int = 32, shuffle_size: int=1024,
         # read and decompress two files at once; flat_map (one at a time) can't keep up with the GPU
         .interleave(lambda x: tf.data.TFRecordDataset(x, compression_type=TFRECORD_COMPRESSION),
                     cycle_length=2, block_length=1, num_parallel_calls=2)
-        .map(lambda record: parse_1_example(decode_example(record)), num_parallel_calls=2)
+        .map(lambda record: parse_1_example(decode_example(record), grid), num_parallel_calls=2)
+    )
+    if inplane_swap:
+        dataset = dataset.map(random_inplane_swap, num_parallel_calls=2)
+    dataset = (
+        dataset
         # .cache()  # remove if all examples don't fit in memory (note interaction with shuffling of files, above)
         .shuffle(shuffle_size)
         .repeat()
@@ -334,12 +382,12 @@ def get_batched_dataset(files, batch_size: int = 32, shuffle_size: int=1024,
     options.experimental_optimization.inject_prefetch = False
     return dataset.with_options(options)
 
-def get_eval_dataset(files, batch_size: int = 1) -> tf.data.Dataset:
+def get_eval_dataset(files, batch_size: int = 1, grid: str = 'resampled') -> tf.data.Dataset:
     """one ordered, unshuffled, non-repeating pass over files (for model.evaluate)"""
     dataset = (
         # 4 readers: gzip decoding is single-threaded per file and ~0.4 s per scan
         tf.data.TFRecordDataset(sorted(files), compression_type=TFRECORD_COMPRESSION, num_parallel_reads=4)
-        .map(lambda record: parse_1_example(decode_example(record)))
+        .map(lambda record: parse_1_example(decode_example(record), grid))
         .batch(batch_size)
         .map(lambda X, y: (tf.cast(X, tf.float32), y))
         .prefetch(1)
@@ -363,9 +411,34 @@ def roi_fitness(curve):
         q = float(np.asarray(quality_ultimate_new(curve / get_baseline_from_curve(curve))))
     return q if np.isfinite(q) else -np.inf
 
-def square_candidates(prob, n, min_dist=6):
-    """centers (x, y, z) of the n in-plane 3x3 squares with the highest mean prob, at least min_dist voxels apart in-plane when on the same slice"""
+# ROIs aren't picked on the end slices of the stack (edge_slices), where a CV scan's last slice had a
+# venous ROI whose signal dropped to 0 halfway through, which AIFitness scored 192 (a tail at 0 looks
+# ideal). An in-plane margin (edge_margin voxels from the image border) is available but off: the
+# carotids enter at the bottom of the field of view, and manual ROIs sit there too (see README).
+EDGE_MARGIN = 0
+EDGE_SLICES = 'both'
+EDGE_SLICE_CHOICES = ('none', 'last', 'both')
+# inference flags an AIF for review when its ROI's AIFitness is below this. On the 383 cross-validation
+# scans it flags 5%, including 5 of the 23 scans that scored below 85% of their manual ROI; most of the
+# rest are weak scans whose manual ROI scores low too (see README). The mask map's peak is no use for
+# this: the model's raw output can be ~0 everywhere while its ranking of squares is still right.
+LOW_AIFITNESS = 80
+
+def roi_allowed(shape, edge_margin=EDGE_MARGIN, edge_slices=EDGE_SLICES):
+    """bool (x, y, z): where a 3x3 square's center may go"""
+    allowed = np.zeros(shape, bool)
+    m = edge_margin + 1  # the square reaches 1 voxel past its center
+    allowed[m:shape[0] - m, m:shape[1] - m, :] = True
+    if edge_slices in ('last', 'both') and shape[2] > 1:
+        allowed[:, :, -1] = False
+    if edge_slices == 'both' and shape[2] > 2:
+        allowed[:, :, 0] = False
+    return allowed
+
+def square_candidates(prob, n, min_dist=6, edge_margin=EDGE_MARGIN, edge_slices=EDGE_SLICES):
+    """centers (x, y, z) of the n in-plane 3x3 squares with the highest mean prob, at least min_dist voxels apart in-plane when on the same slice, away from the edges (roi_allowed)"""
     score = scipy.ndimage.uniform_filter(prob, size=(3, 3, 1), mode='constant')
+    score = np.where(roi_allowed(prob.shape, edge_margin, edge_slices), score, -np.inf)
     centers = []
     for i in np.argsort(score, axis=None)[::-1]:
         c = np.array(np.unravel_index(i, prob.shape))
@@ -381,19 +454,20 @@ def square_roi(shape, center):
     roi[max(x - 1, 0):x + 2, max(y - 1, 0):y + 2, z] = True
     return roi
 
-def select_roi(prob, volume, method='top20', n_candidates=5):
+def select_roi(prob, volume, method='top20', n_candidates=5, edge_margin=EDGE_MARGIN, edge_slices=EDGE_SLICES):
     """
     binary AIF ROI (bool, prob's shape) from the model's mask map, both at the input's own size:
     prob is x*y*z, volume is x*y*z*t (only used by square_fitness)
     """
     if method == 'top20':
         roi = np.zeros(prob.shape, bool)
-        roi[np.unravel_index(np.argsort(prob, axis=None)[-20:], prob.shape)] = True
+        allowed_prob = np.where(roi_allowed(prob.shape, edge_margin, edge_slices), prob, -np.inf)
+        roi[np.unravel_index(np.argsort(allowed_prob, axis=None)[-20:], prob.shape)] = True
         return roi
     if method == 'square':
-        return square_roi(prob.shape, square_candidates(prob, 1)[0])
+        return square_roi(prob.shape, square_candidates(prob, 1, edge_margin=edge_margin, edge_slices=edge_slices)[0])
     if method == 'square_fitness':
-        rois = [square_roi(prob.shape, c) for c in square_candidates(prob, n_candidates)]
+        rois = [square_roi(prob.shape, c) for c in square_candidates(prob, n_candidates, edge_margin=edge_margin, edge_slices=edge_slices)]
         return rois[int(np.argmax([roi_fitness(volume[roi].mean(0)) for roi in rois]))]
     raise ValueError(f"roi method must be one of {ROI_METHODS}, not {method}")
 
