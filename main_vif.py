@@ -491,7 +491,7 @@ def training_model(args, hparams=None):
     
     # if TFRecords directory does not exist or is empty, write TFRecords
     # records are read every epoch, so keep them on local disk when the dataset is on a network share
-    TFRecord_path = args.tfrecord_path if args.tfrecord_path.strip() else os.path.join(DATASET_DIR,'TFRecords')
+    TFRecord_path = args.tfrecord_path if args.tfrecord_path.strip() else os.path.join(DATASET_DIR, 'TFRecords_native' if args.grid == 'native' else 'TFRecords')
     if args.rebuild_tfrecords == 1 and os.path.exists(TFRecord_path):
         print('Rebuilding TFRecords to include updated labels.')
         for tfrecord_file in os.listdir(TFRecord_path):
@@ -615,7 +615,7 @@ if __name__== "__main__":
     parser.add_argument("--input_folder", type=str, default=" ", help="path of the folder to be evaluated")
     parser.add_argument("--save_image", type=int, default=0, help="save the vascular function as image")
     parser.add_argument("--rebuild_tfrecords", type=int, default=0, help="set to 1 to delete and rewrite the TFRecords (required after the record format changes)")
-    parser.add_argument("--tfrecord_path", type=str, default=" ", help="folder for the TFRecords (default: <dataset_path>/TFRecords); local disk is much faster than a network share")
+    parser.add_argument("--tfrecord_path", type=str, default=" ", help="folder for the TFRecords (default: <dataset_path>/TFRecords_native, or <dataset_path>/TFRecords with --grid resampled); local disk is much faster than a network share")
     parser.add_argument("--deterministic", type=int, default=0, help="set to 1 for bit-reproducible runs (slower Conv3D gradients)")
     parser.add_argument("--augment", type=int, default=1, help="random flips, in-plane transposes and intensity scaling during training (0 to turn off)")
     parser.add_argument("--site_balance", type=float, default=0.5, help="draw training scans per site in proportion to (site's scan count)**site_balance: 1 = natural mix, 0 = every site equally, 0.5 = in between")
@@ -629,17 +629,23 @@ if __name__== "__main__":
     parser.add_argument("--fitness_weight", type=float, default=0.0, help="training: add this times the AIFitness points the predicted curve scores below the manual curve to the curve loss (0 = off, what runs before this flag got); see README for how the default suggestion was picked")
     parser.add_argument("--init_weights", type=str, default=" ", help="training: start from this checkpoint instead of random weights (fine-tuning)")
     parser.add_argument("--learning_rate", type=float, default=0.001, help="training: starting learning rate (the cosine schedule decays it to 1e-6)")
-    parser.add_argument("--kernel_ao", type=str, default="3,11,11", help="training: Conv3D kernel size of the first and last U-Net blocks along x,y,z (the input is x, y, z, time). The default spans 3 voxels in x and 11 in y and through the slices; 11,11,3 is wide in-plane and thin through the thick slices. Inference reads it from the checkpoint")
-    parser.add_argument("--kernel_body", type=str, default="3,7,7", help="training: Conv3D kernel size of the other U-Net blocks along x,y,z (e.g. 7,7,3); see --kernel_ao")
+    parser.add_argument("--kernel_ao", type=str, default=None, help="training: Conv3D kernel size of the first and last U-Net blocks along x,y,z (the input is x, y, z, time). Default 3,11,5 on the native grid and 3,11,11 on the resampled grid, which cover about the same anatomy. Inference reads it from the checkpoint")
+    parser.add_argument("--kernel_body", type=str, default=None, help="training: Conv3D kernel size of the other U-Net blocks along x,y,z. Default 3,7,3 on the native grid and 3,7,7 on the resampled grid; see --kernel_ao")
     parser.add_argument("--split_dir", type=str, default=" ", help="training: read train/val/test_set.txt from this folder (a cross-validation fold from make_cv_splits.py) instead of the checkpoint folder")
-    parser.add_argument("--grid", type=str, default="resampled", choices=GRIDS, help="training: the voxel grid the model sees. resampled: every scan zoomed to 256x256x32 (what runs before this flag got); native: each scan's own voxels, zero padded to a multiple of 8 (needs --batch_size 1, --model_name best and its own --tfrecord_path). Time is resampled to 32 frames either way. Inference reads it from the checkpoint")
+    parser.add_argument("--grid", type=str, default="native", choices=GRIDS, help="training: the voxel grid the model sees. native (default): each scan's own voxels, zero padded to a multiple of 8 (needs --batch_size 1 and --model_name best; records default to <dataset_path>/TFRecords_native); resampled: every scan zoomed to 256x256x32 (cosine_lr and every run before this flag). Time is resampled to 32 frames either way. Inference reads it from the checkpoint")
     parser.add_argument("--mixed_precision", type=int, default=1, help="train with bfloat16 compute and float32 outputs/loss (training modes only)")
 
     args = parser.parse_args()
 
     if args.grid == 'native' and args.mode != 'inference' and (args.batch_size != 1 or args.model_name != 'best'):
         # native-grid scans differ in size, and the attention blocks reshape to a fixed size
-        parser.error('--grid native needs --batch_size 1 and --model_name best')
+        parser.error('--grid native needs --batch_size 1 and --model_name best; use --grid resampled for other settings')
+    if args.grid == 'native' and args.mode == 'hp_tuning':
+        parser.error('hp_tuning builds fixed-size models; use --grid resampled')
+    # kernels not given: the grid's defaults, written back so log.txt records what was trained
+    default_ao, default_body = default_kernel_sizes(args.grid)
+    args.kernel_ao = args.kernel_ao or ','.join(map(str, default_ao))
+    args.kernel_body = args.kernel_body or ','.join(map(str, default_body))
 
     # both must be set before any model is built
     if args.deterministic == 1:

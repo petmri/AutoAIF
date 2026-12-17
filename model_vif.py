@@ -416,6 +416,15 @@ def modified_attention_block(x, filters):
 # 11 (7) in y and 11 (7) through the slices
 KERNEL_SIZE_AO = (3, 11, 11)
 KERNEL_SIZE_BODY = (3, 7, 7)
+# training defaults on the native grid: about the same anatomy as the kernels above cover on the resampled grid
+# (resampling stretches the 12-14-slice sites to 32 slices, so 11 resampled slices are about 5 native ones)
+NATIVE_KERNEL_SIZE_AO = (3, 11, 5)
+NATIVE_KERNEL_SIZE_BODY = (3, 7, 3)
+
+
+def default_kernel_sizes(grid):
+    """(kernel_size_ao, kernel_size_body) that training uses on grid when --kernel_ao/--kernel_body aren't given"""
+    return (NATIVE_KERNEL_SIZE_AO, NATIVE_KERNEL_SIZE_BODY) if grid == 'native' else (KERNEL_SIZE_AO, KERNEL_SIZE_BODY)
 
 
 NORM_GROUPS = 8
