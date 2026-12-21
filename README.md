@@ -123,6 +123,8 @@ python cv_score.py --recipes native_base <other recipe> --baseline native_base
 
 `cv_failures.py` draws the scans whose ROI scored below `--threshold` % (default 85) of their manual ROI, or any `--scans`: the contrast-enhancement image on the manual and model slices, the mask map and the curves, with the manual artery's rank among the model's squares. Of the 23 such scans for `native_base`, about 7 were wrong picks (a vein, an end-slice dropout, a noise-dominated curve, a diluted segment); the rest were the other carotid or a different segment of the same one, with a slightly lower peak or higher tail.
 
+`run_cv_ktrans.sh` checks what the picks do to the perfusion parameters: it fits the cross-validated scans that have a DCEPrep run with the manual, the model's and the production AIF (ROCKETSHIP, Patlak), and `cv_ktrans.py compare` reports GM/WM Ktrans and vp against the manual AIF. It needs a ROCKETSHIP checkout with the soft test-retest scripts (`ROCKETSHIP=<path>`).
+
 Each fold trains on about 265 scans (70%), validates on about 41 and tests on about 76, so the scores are a little below a model trained on 80%, but the same for every recipe. `main_vif.py --split_dir` reads a fold's splits. Records are written one per scan (`scan_<site>__<file>.tfrecords`) in a folder all folds and recipes of a grid share; older folders with split-position names (`train_000-of-305...`) still work for single runs. A native-grid fold takes about 2 hours, so a recipe about 10. `cv_summary.txt` lists, per recipe and checkpoint (best, swa), the mean and per-site AIFitness, and against `--baseline` the mean paired difference with a 95% bootstrap CI over scans, the Wilcoxon p and the difference in each fold.
 
 ### Evaluating Model (DEPRECATED)
