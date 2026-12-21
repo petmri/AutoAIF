@@ -30,8 +30,16 @@ for step in ${*:-select masks copy inputs fits tables compare save}; do
     masks) $PY cv_export_masks.py --scans_file "$WORK/scans.txt" --out_dir "$WORK/masks" 2> "$WORK/logs/masks.err" ;;
     copy) # local copy of what the fits read: six passes over the network would take hours
         mkdir -p "$BASE"
-        rsync -a -r --prune-empty-dirs --files-from=<(sed 's|$|/|' "$WORK/sessions.txt") --include='*/' --include='dce/*_desc-hmc_DCE.nii.gz' \
-            --include='dce/*_desc-hmc_maxdisp.txt' --include='dce/*_desc-AIFtopvoxels_mask.nii*' --include='anat/*_space-DCEref_*' --exclude='*' "$PROD/" "$BASE/" ;;
+        # only what run_softretest_derive_arm.py links: the anat folder also holds several GB of flip-angle images
+        keep=(); for f in dce/*_desc-hmc_DCE.nii.gz dce/*_desc-hmc_maxdisp.txt dce/*_desc-AIFtopvoxels_mask.nii{,.gz}; do keep+=("--include=$f"); done
+        for f in T1map desc-brain_mask label-brain_mask label-WM_mask label-GM_mask label-CSF_mask desc-wmparc; do keep+=("--include=anat/*_space-DCEref_$f.nii" "--include=anat/*_space-DCEref_$f.nii.gz"); done
+        copy=(rsync -a -r --prune-empty-dirs "--files-from=$WORK/session_folders.txt" "--include=*/" "${keep[@]}" "--exclude=*")
+        sed 's|$|/|' "$WORK/sessions.txt" > "$WORK/session_folders.txt"
+        need=$("${copy[@]}" --dry-run --stats "$PROD/" "$BASE/" | awk '/Total transferred file size/{gsub(",","",$5); print int($5/1e9)+1}')
+        free=$(df --output=avail -BG "$BASE" | tail -1 | tr -dc 0-9)
+        echo "to copy: $need GB, free: $free GB"
+        [ "$free" -ge $((need + 30)) ] || { echo "not enough disk space (30 GB is kept for the fits and the rest of the machine)"; exit 1; }
+        "${copy[@]}" "$PROD/" "$BASE/" ;;
     inputs)
         for a in $ARMS; do
             [ "$a" = production ] && m="--mask-pattern 'dce/*_desc-AIFtopvoxels_mask.nii*'" || m="--mask-root '$WORK/masks/$a' --mask-pattern 'dce/*_label-AIF_mask.nii.gz'"
