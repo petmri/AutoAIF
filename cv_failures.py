@@ -71,7 +71,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--recipe', default='native_base')
     parser.add_argument('--checkpoint', default='swa', choices=list(CHECKPOINT_FILES))
-    parser.add_argument('--roi_method', default='square_fitness')
+    parser.add_argument('--roi_method', default='square_fitness', choices=['square_fitness'], help='the only method the figures can redraw')
     parser.add_argument('--threshold', type=float, default=85, help='scans below this %% of their manual AIFitness')
     parser.add_argument('--n_candidates', type=int, default=5, help='square_fitness candidates (as at inference)')
     parser.add_argument('--rows_per_page', type=int, default=6)
@@ -90,8 +90,8 @@ def main():
     if args.scans:
         failures = s[s.scan.isin(args.scans)].sort_values('pct')
     else:
-        failures = s[s.pct < args.threshold].sort_values('pct')
-        print(f'{len(failures)} of {len(s)} scans below {args.threshold}% of manual')
+        failures = s[~(s.pct >= args.threshold)].sort_values('pct')  # with the scans that have no score
+        print(f'{len(failures)} of {len(s)} scans below {args.threshold}% of manual or without a score')
     fig_dir = os.path.join(args.out_dir, args.name or f'failures_{args.recipe}_{args.checkpoint}')
     os.makedirs(fig_dir, exist_ok=True)
 

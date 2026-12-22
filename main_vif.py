@@ -113,7 +113,8 @@ def inference_mode(args, file):
     if review:
         print(f'WARNING: AIF ROI scores {fitness:.1f} AIFitness (< {LOW_AIFITNESS}), review {file}_mask.nii')
     with open(os.path.join(args.save_output_path, file + '_aif_qc.json'), 'w', encoding='utf-8') as f:
-        json.dump({'AIFitness': round(fitness, 2), 'Review': review, 'ReviewBelowAIFitness': LOW_AIFITNESS,
+        # null when the curve can't be scored (roi_fitness gives -inf, which isn't valid JSON)
+        json.dump({'AIFitness': round(fitness, 2) if np.isfinite(fitness) else None, 'Review': review, 'ReviewBelowAIFitness': LOW_AIFITNESS,
                    'MaskMapPeak': float(mask.max()), 'RoiMethod': args.roi_method,
                    'RoiCenterVoxel': [int(round(v)) for v in np.argwhere(roi).mean(0)]}, f, indent=2)
 
@@ -608,7 +609,7 @@ if __name__== "__main__":
     parser.add_argument("--save_output_path", type=str, default=" ", help="path to save model results")
     parser.add_argument("--save_checkpoint_path", type=str, default=" ", help="path to save model's checkpoint")
     parser.add_argument("--model_weight_path", type=str, default=" ", help="file of the model's checkpoint")
-    parser.add_argument("--model_name", type=str, default="best", help="best, attn, or modified_attn")
+    parser.add_argument("--model_name", type=str, default="best", help="best; attn and modified_attn don't build with Keras 3")
     parser.add_argument("--input_path", type=str, default=" ", help="input image path")
     parser.add_argument("--epochs", type=int, default=200, help="number of epochs")
     parser.add_argument("--batch_size", type=int, default=1, help="batch size")
@@ -637,6 +638,8 @@ if __name__== "__main__":
 
     args = parser.parse_args()
 
+    if args.mode == 'training' and args.model_name in ('attn', 'modified_attn'):
+        parser.error(f"--model_name {args.model_name} can't be built with Keras 3 (its attention blocks call tf.matmul on Keras tensors); use best")
     if args.grid == 'native' and args.mode != 'inference' and (args.batch_size != 1 or args.model_name != 'best'):
         # native-grid scans differ in size, and the attention blocks reshape to a fixed size
         parser.error('--grid native needs --batch_size 1 and --model_name best; use --grid resampled for other settings')
@@ -646,6 +649,10 @@ if __name__== "__main__":
     default_ao, default_body = default_kernel_sizes(args.grid)
     args.kernel_ao = args.kernel_ao or ','.join(map(str, default_ao))
     args.kernel_body = args.kernel_body or ','.join(map(str, default_body))
+    try:
+        parse_kernel_size(args.kernel_ao), parse_kernel_size(args.kernel_body)
+    except ValueError as e:
+        parser.error(str(e))
 
     # both must be set before any model is built
     if args.deterministic == 1:

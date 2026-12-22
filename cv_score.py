@@ -8,8 +8,10 @@ scan, as make_mosaics.py does. So all scans are scored, instead of one 38-scan t
 
 Per-scan scores are appended to <out_dir>/cv_scores.csv as they're computed; rerunning skips what's
 there, so it can be rerun as more folds finish. The summary (cv_summary.txt) compares each recipe with
---baseline on the scans both have scores for: mean difference with a 95% bootstrap CI over scans, the
-Wilcoxon signed-rank p, and the difference per fold. Each fold is a separate training run, so
+--baseline on the scans both have scores for: mean difference with a 95% bootstrap CI, the Wilcoxon
+signed-rank p, and the difference per fold. The CI resamples participants and the test uses one mean
+difference per participant, since some were scanned more than once. Scans whose curve can't be scored
+(no baseline frames) are left out of those numbers and counted in the summary. Each fold is a separate training run, so
 differences that hold in most folds aren't one run's luck.
 """
 import argparse
@@ -22,6 +24,8 @@ import tensorflow as tf
 from scipy.stats import wilcoxon
 
 from aif_metric import quality_ultimate_new, get_baseline_from_curve
+from cv_ktrans import boot
+from make_cv_splits import subject
 from model_vif import load_vif_model, model_grid, X_DIM, Y_DIM, Z_DIM, T_DIM
 from utils_vif import preprocessing, resize_mask, select_roi, ROI_METHODS
 
@@ -32,7 +36,7 @@ COLUMNS = ['recipe', 'checkpoint', 'roi_method', 'fold', 'site', 'scan', 'qualit
 
 
 def aifitness(curve):
-    """AIFitness of a raw ROI curve, normalized by its pre-contrast baseline, as in make_mosaics.py"""
+    """AIFitness of a raw ROI curve, normalized by its pre-contrast baseline, as in make_mosaics.py (NaN if it has none)"""
     return float(tf.get_static_value(quality_ultimate_new(curve / get_baseline_from_curve(curve))))
 
 
@@ -87,6 +91,9 @@ def score(args):
                         continue
                     roi = select_roi(prob, volume, method)
                     rows.append([recipe, checkpoint, method, k, site, scan, aifitness(volume[roi].mean(0)), manual, float(prob.max())])
+            for r in rows:
+                if not np.isfinite(r[6:8]).all():
+                    print(f'  WARNING: {scan} {r[0]}/{r[1]} {r[2]}: AIFitness {r[6]}, manual {r[7]}')
             if rows:
                 pd.DataFrame(rows, columns=COLUMNS).to_csv(out_csv, mode='a', header=not os.path.exists(out_csv), index=False)
             print(f'  {i + 1}/{len(test_set)} {scan}')
@@ -94,14 +101,10 @@ def score(args):
         tf.keras.backend.clear_session()
 
 
-def bootstrap_ci(x, n=5000, seed=0):
-    rng = np.random.default_rng(seed)
-    means = rng.choice(x, (n, len(x))).mean(1)
-    return np.percentile(means, [2.5, 97.5])
-
-
 def summarize(args):
     scores = pd.read_csv(os.path.join(args.out_dir, 'cv_scores.csv'))
+    scores[['quality', 'manual']] = scores[['quality', 'manual']].replace([np.inf, -np.inf], np.nan)
+    scores['subject'] = [subject(s.split('/')[1]) for s in scores.scan]
     scores['model'] = scores.recipe + '/' + scores.checkpoint
     lines = []
     for method in args.roi_methods:
@@ -112,26 +115,29 @@ def summarize(args):
         lines.append(f'{"model":34s}{"scans":>6s}{"folds":>6s}{"mean":>8s}{"median":>8s}{"% manual":>10s}  per site')
         for model, g in s.groupby('model'):
             per_site = ', '.join(f'{site} {v:.1f}' for site, v in g.groupby('site').quality.mean().items())
-            lines.append(f'{model:34s}{len(g):6d}{g.fold.nunique():6d}{g.quality.mean():8.2f}{g.quality.median():8.2f}'
+            lines.append(f'{model:34s}{g.quality.notna().sum():6d}{g.fold.nunique():6d}{g.quality.mean():8.2f}{g.quality.median():8.2f}'
                          f'{100 * (g.quality / g.manual).median():10.1f}  {per_site}')
+            if g.quality.isna().any():
+                lines.append(f'{"":34s}{g.quality.isna().sum()} more could not be scored: {", ".join(g.scan[g.quality.isna()])}')
         manual = s.drop_duplicates('scan')
-        lines.append(f'{"Manual":34s}{len(manual):6d}{"":6s}{manual.manual.mean():8.2f}{manual.manual.median():8.2f}')
+        lines.append(f'{"Manual":34s}{manual.manual.notna().sum():6d}{"":6s}{manual.manual.mean():8.2f}{manual.manual.median():8.2f}')
 
-        wide = s.pivot_table(index=['scan', 'fold'], columns='model', values='quality').reset_index()
+        wide = s.pivot_table(index=['scan', 'subject', 'fold'], columns='model', values='quality').reset_index()
         base_models = [m for m in wide.columns if isinstance(m, str) and m.split('/')[0] == args.baseline]
         others = [m for m in wide.columns if isinstance(m, str) and '/' in m and m not in base_models]
         if base_models and (others or len(base_models) > 1):
-            lines.append(f'\nPaired differences vs {args.baseline} (same scans; per-fold means show if it holds across training runs)')
+            lines.append(f'\nPaired differences vs {args.baseline} (same scans; CI and p over participants; per-fold means show if it holds across training runs)')
             for base in base_models:
                 for other in others + [m for m in base_models if m != base]:
-                    pair = wide[['fold', base, other]].dropna()
+                    pair = wide[['subject', 'fold', base, other]].dropna()
                     if len(pair) < 2:
                         continue
                     d = pair[other] - pair[base]
-                    lo, hi = bootstrap_ci(d.values)
-                    p = wilcoxon(d).pvalue if (d != 0).any() else 1.0
+                    lo, hi = boot(pair.assign(d=d), 'd', np.mean, n=5000)
+                    per_subject = d.groupby(pair.subject).mean()
+                    p = wilcoxon(per_subject).pvalue if (per_subject != 0).any() else 1.0
                     per_fold = ' '.join(f'{v:+.1f}' for v in d.groupby(pair.fold).mean())
-                    lines.append(f'{other:>30s} - {base:<24s} {d.mean():+6.2f} [{lo:+.2f}, {hi:+.2f}]  p={p:.3f}  n={len(d)}  '
+                    lines.append(f'{other:>30s} - {base:<24s} {d.mean():+6.2f} [{lo:+.2f}, {hi:+.2f}]  p={p:.3f}  n={len(d)} scans, {len(per_subject)} participants  '
                                  f'better/worse {int((d > 0.5).sum())}/{int((d < -0.5).sum())}  folds: {per_fold}')
         lines.append('')
     text = '\n'.join(lines)

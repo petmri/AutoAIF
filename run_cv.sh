@@ -36,4 +36,4 @@ for fold_dir in "$CV_DIR"/splits/fold_*; do
         --save_checkpoint_path "$out" --tfrecord_path "$TFRECORDS" --epochs "$EPOCHS" --batch_size 1 "$@"
 done
 
-python cv_score.py --cv_dir "$CV_DIR" --recipes "$recipe" --out_dir "$OUT_DIR"
+python cv_score.py --dataset_path "$DATASET" --cv_dir "$CV_DIR" --recipes "$recipe" --out_dir "$OUT_DIR"

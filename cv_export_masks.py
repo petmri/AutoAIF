@@ -69,7 +69,7 @@ if __name__ == '__main__':
                 prob = resize_mask(model.predict(preprocessing(volume, grid), verbose=0)[0].astype(float), volume, grid).squeeze()
                 roi = select_roi(prob, volume, args.roi_method)
                 fitness = aifitness(volume[roi].mean(0))
-                if abs(fitness - r.quality) > 0.5:
+                if not abs(fitness - r.quality) <= 0.5:  # also true when either score is NaN
                     mismatched += 1
                     print(f'  MISMATCH {r.scan}: AIFitness {fitness:.2f}, cv_scores.csv has {r.quality:.2f}', flush=True)
                     continue

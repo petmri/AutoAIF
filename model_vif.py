@@ -543,6 +543,8 @@ def parse_kernel_size(text):
     size = tuple(int(v) for v in text.strip().strip('()').split(','))
     if len(size) != 3 or min(size) < 1:
         raise ValueError(f'kernel size needs 3 positive integers (x, y, z), not {text!r}')
+    if size == (1, 1, 1):
+        raise ValueError("kernel size 1,1,1 isn't supported: checkpoint_kernel_sizes can't read it back from the checkpoint")
     return size
 
 
