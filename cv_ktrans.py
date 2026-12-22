@@ -20,6 +20,7 @@ from scipy.stats import mannwhitneyu, spearmanr, wilcoxon
 
 FAILURE = 0.85  # of the manual ROI's AIFitness, as in cv_failures.py
 GOOD_FIT = 0.8  # adjusted R2 of the AIF fit
+REVIEW = 80  # AIFitness below which inference flags the ROI for review
 NEEDED = ('dce/*_desc-hmc_DCE.nii.gz', 'dce/*_desc-AIFtopvoxels_mask.nii*', 'anat/*_space-DCEref_T1map.nii*',
           'anat/*_space-DCEref_label-GM_mask.nii*', 'anat/*_space-DCEref_label-WM_mask.nii*', 'anat/*_space-DCEref_desc-brain_mask.nii*')
 
@@ -30,7 +31,8 @@ def read_scores(args):
     s[['subject', 'session']] = s.scan.str.extract(r'(sub-[^_]+)_(ses-[^_]+)')
     s['fitness_ratio'] = s.quality / s.manual
     s['failure'] = s.fitness_ratio < FAILURE
-    return s[['scan', 'site', 'subject', 'session', 'fitness_ratio', 'failure']]
+    s['review'] = s.quality < REVIEW
+    return s[['scan', 'site', 'subject', 'session', 'fitness_ratio', 'failure', 'review']]
 
 
 def select(args):
@@ -90,6 +92,14 @@ def closer(w, name):
           f'  model closer in {(d.delta < 0).sum()}  p={p:.3f}')
 
 
+def large_errors(g):
+    """Who is more than 1.5x off, and does the review flag find those scans?"""
+    g = g.dropna(subset=['d_model', 'd_production'])
+    model, production = g.d_model.abs() > np.log(1.5), g.d_production.abs() > np.log(1.5)
+    print(f'  >1.5x off: both {(model & production).sum()}, only model {(model & ~production).sum()}, only production {(~model & production).sum()};'
+          f' the review flag marks {(g.review & model).sum()} of the model\'s {model.sum()}, and {(g.review & ~model).sum()} other scans')
+
+
 def compare(args):
     t = pd.read_csv(os.path.join(args.tables, 'roi_medians.csv'))
     t = t[t.region.isin(['GM', 'WM']) & t.parameter.isin(['Ktrans', 'vp'])]
@@ -127,6 +137,7 @@ def compare(args):
                 closer(h, site)
             if not suffix:
                 closer(g[good[g.index]], 'good fits')
+            large_errors(g)
             m = g.dropna(subset='d_model')
             print(f'  model, failures against others: p={mannwhitneyu(m[m.failure].d_model.abs(), m[~m.failure].d_model.abs()).pvalue:.4f};'
                   f' |difference| against AIFitness % of manual: spearman {spearmanr(m.fitness_ratio, m.d_model.abs())[0]:+.2f}')
