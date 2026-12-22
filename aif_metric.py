@@ -8,15 +8,12 @@ np.random.seed(0)
 random.seed(0)
 os.environ['PYTHONHASHSEED'] = str(0)
 
-tf.config.experimental.enable_op_determinism()
-
 def seed_worker(worker_id):
     worker_seed = int(tf.random.uniform(shape=[], maxval=2**32, dtype=tf.int64))
     np.random.seed(worker_seed)
     random.seed(worker_seed)
-os.environ['TF_DETERMINISTIC_OPS'] = '1'
-os.environ['TF_CUDNN_DETERMINISTIC'] = '1'
 # CODE ABOVE IS FOR REPRODUCIBILITY
+# op determinism is opt-in (main_vif.py --deterministic 1) because it slows the Conv3D gradients
 
 # get metric of AIF
 def quality_peak(aif_curve):
